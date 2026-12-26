@@ -1,0 +1,247 @@
+import toySrc from '@repo/pkg/toy/toy.go?raw'
+import { KVCacheExplorer } from './widgets/KVCacheExplorer'
+
+# The Token Loop and the KV Cache
+
+<Prereq>
+
+Builds on [Chapter 01](#/chapter/gpu-roofline): decode is memory-bound, so every extra byte you read per token directly limits both latency and max batch size.
+
+</Prereq>
+
+## The question first
+
+You ask an LLM for a 1,000-token answer. When generating token #1,000, the attention layer must attend to all **999 tokens before it**.
+
+<Predict
+  id="ch02-kv-cost"
+  question="If we cache past Keys and Values so we don't recompute them every step, what is the memory bill for 32 concurrent 8k-token conversations on Llama-3-8B-like (FP16)?"
+  options={[
+    '~512 MiB total (negligible next to 16 GB weights)',
+    '~4 GiB total',
+    '~32 GiB total (TWICE the size of the model weights!)',
+    '~128 GiB total (OOMs an A100 immediately)',
+  ]}
+>
+
+**~32 GiB total — twice as large as the 16 GB model weights!** One 8k-token conversation costs **1.00 GiB** of KV cache (128 KiB/token). Multiply by 32 users and you burn 32 GiB *on top of* the 16 GB weights and ~8 GB activation reserve.
+
+This is the fundamental tension of LLM serving: **the KV cache turns $O(n^2)$ projection work into $O(n)$, saving ~100× compute at 256 tokens — but it turns memory into the hard cap on concurrency.**
+
+</Predict>
+
+## Backend intuition: materialized views vs running `SELECT *` in a loop
+
+Think of a Postgres dashboard showing a running summary of an append-only event log.
+- **Without a cache (naive decoding):** Every time event #1,000 arrives, you re-scan events #1..999 and recompute every intermediate transform from scratch. Work grows as $1 + 2 + 3 + \dots + n = O(n^2)$.
+- **With a materialized view (KV cache):** Because historical events are **immutable** (causal attention masks out future tokens!), past Keys and Values never change. You persist each row's $K$ and $V$ vectors once, compute only the new row's $(Q, K, V)$, append $(K, V)$ to the cache, and scan the cached rows.
+
+The catch is the same as in databases: **RAM isn't free.** If every active WebSocket connection holds 1 GiB of materialized state in memory, you run out of RAM long before you run out of CPU.
+
+---
+
+## Full theory: causal attention, KV sizing formula, and shrinking tricks
+
+### 1. Why past $K$ and $V$ never change (causal masking)
+
+In a decoder-only transformer, self-attention at position $t$ computes:
+
+$$\text{Attn}(q_t, K_{1..t}, V_{1..t}) = \sum_{i=1}^{t} \text{softmax}\!\left(\frac{q_t \cdot k_i}{\sqrt{d_h}}\right) v_i$$
+
+Because of the **causal mask**, token $i$ only attends to positions $1..i$ — never to future positions $j > i$. Therefore, once token $i$ passes through all layers during **prefill** (or its own decode step), its Key vector $k_i^{(\ell)}$ and Value vector $v_i^{(\ell)}$ at every layer $\ell$ are **frozen forever**.
+
+At decode step $t+1$:
+1. Embed only the **single** newest token $x_{t+1}$.
+2. Project $q_{t+1} = x_{t+1} W_Q$, $k_{t+1} = x_{t+1} W_K$, $v_{t+1} = x_{t+1} W_V$.
+3. Append $(k_{t+1}, v_{t+1})$ to the cache.
+4. Attend $q_{t+1}$ against all cached $K_{1..t+1}, V_{1..t+1}$.
+5. Project logits for **only** the last position and sample the next token.
+
+Compare total projection work over $N$ generated tokens:
+- **Naive (no cache):** step $t$ projects $t$ tokens → $\sum_{t=1}^N t = \frac{N(N+1)}{2} = \mathbf{O(N^2)}$.
+- **Cached:** each step projects 1 token → $\mathbf{O(N)}$ projections (attention dot products over cached K/V still total $O(N^2)$ scalar ops, which are much smaller than the weight matmuls until very long contexts).
+
+### 2. The KV cache memory formula (memorize this!)
+
+Every single token stores a **K vector and a V vector** (factor of **2**) for every **layer** ($L$), every **KV head** ($H_{kv}$), and every **head dimension** ($d_h$), at $b_{kv}$ bytes per element (2 bytes for FP16/BF16, 1 byte for FP8/INT8):
+
+$$\text{KV}_{\text{bytes/token}} = 2 \times L \times H_{kv} \times d_h \times b_{kv}$$
+
+For a batch of $B$ sequences with average context length $N$:
+
+$$\text{KV}_{\text{total}} = B \times N \times \text{KV}_{\text{bytes/token}}$$
+
+#### Worked example 1: Llama-3-8B-like (GQA, FP16)
+$L = 32$, $H_{kv} = 8$ (32 query heads grouped 4:1 onto 8 KV heads!), $d_h = 128$, $b_{kv} = 2$:
+
+$$\text{KV}_{\text{tok}} = 2 \times 32 \times 8 \times 128 \times 2 = 131{,}072\;\text{B} = \mathbf{128\;\text{KiB/token}}$$
+
+- One 8,192-token conversation: $8192 \times 128\;\text{KiB} = \mathbf{1.00\;\text{GiB}}$
+- 32 concurrent 8k users: $\mathbf{32\;\text{GiB}}$
+- If it had used classic **MHA** ($H_{kv} = 32$): **512 KiB/token** (4× bigger — 128 GiB for 32 users, immediate OOM!).
+
+#### Worked example 2: Llama-3-70B-like (GQA, FP16)
+$L = 80$, $H_{kv} = 8$ (64 query heads grouped 8:1!), $d_h = 128$, $b_{kv} = 2$:
+
+$$\text{KV}_{\text{tok}} = 2 \times 80 \times 8 \times 128 \times 2 = 327{,}680\;\text{B} = \mathbf{320\;\text{KiB/token}}$$
+
+- One 8,192-token conversation: $\mathbf{2.50\;\text{GiB}}$
+- 32 concurrent 8k users: $\mathbf{80\;\text{GiB}}$ (an entire A100 just for KV cache!).
+
+### 3. Five ways real systems shrink the KV cache
+
+| Technique | How it works | KV Reduction | Trade-off |
+|---|---|---|---|
+| **MQA** (Shazeer, 1911.02150) | All query heads share 1 KV head | $H_q\times$ (e.g. 32×) | Small quality drop; requires training/uptraining |
+| **GQA** (Ainslie et al., 2305.13245) | Groups of query heads share a KV head | $H_q / H_{kv}\times$ (4–8×) | Sweet spot; standard in Llama-3, Qwen, Mistral |
+| **MLA** (DeepSeek-V2, 2405.04434) | Low-rank latent compression of K/V | ~4–16× (verify model) | More complex RoPE + matmul absorption kernel |
+| **FP8 / INT8 KV cache** | Store K/V in 8-bit with per-head/tensor scales | **2×** | Tiny accuracy drop; validate on long-context needle evals |
+| **Sliding window / KV eviction** | Keep only last $W$ tokens (+ sink tokens) | Bounded $O(W)$ | Loses exact recall outside the window |
+
+### 4. Sampling lives at the end of the token loop
+
+The forward pass outputs raw logits $z \in \mathbb{R}^{|V|}$ for the **last position only**. Sampling transforms $z$ into the next token ID:
+1. **Temperature** ($T$): scale logits $z' = z / T$. As $T \to 0$, approaches greedy `argmax`.
+2. **Top-k:** zero out all tokens outside the $k$ highest logits.
+3. **Top-p (nucleus):** sort descending, keep smallest set whose cumulative probability $\ge p$.
+4. **Stop conditions:** EOS token, stop strings, or `max_tokens`.
+
+---
+
+## Interactive explorer: compute savings vs HBM wall
+
+Try these experiments:
+1. Toggle **Attention heads** from `MHA` → `GQA` → `MQA` on Llama-8B at 32 users × 8k context — watch the bar slam past the 80 GB wall in MHA and drop safely inside under GQA.
+2. Switch **KV dtype** from `FP16` to `FP8` — max concurrent users nearly doubles for free!
+3. Bump **Context length** to `32,768` on Llama-70B — notice how quickly a handful of long-context users eats an entire 80 GB GPU.
+
+<KVCacheExplorer />
+
+---
+
+## How real systems store and manage KV cache
+
+<Callout kind="real" title="vLLM, SGLang & TensorRT-LLM">
+
+- **Memory layout:** `[num_blocks, block_size, num_kv_heads, head_dim]` (or FlashAttention-friendly layouts) allocated once at startup by grabbing `gpu_memory_utilization` (e.g., 0.90) of remaining HBM after weights are loaded and profiled.
+- **FP8 KV cache:** Both vLLM (`--kv-cache-dtype fp8`) and TensorRT-LLM support FP8 E4M3/E5M2 KV caches with calibrated scaling factors (verify exact flags per version). Halves both KV capacity pressure AND decode KV read bandwidth!
+- **Cross-request sharing:** Because cached K/V for a token prefix is immutable, engines layer **PagedAttention** (Chapter 04) and **RadixAttention / block hashing** (Chapter 05) right on top of the KV pool.
+
+</Callout>
+
+---
+
+## Failure modes & production gotchas
+
+<Callout kind="break" title="What breaks in production">
+
+1. **Unbounded context blowing up batch size:** One tenant sends 128k-token PDFs. On Llama-8B FP16, each 128k request consumes **16 GiB** of KV cache — replacing 32 normal 4k users and crashing concurrency.
+2. **Naive KV quantization silently hurting retrieval:** FP8 KV often looks fine on perplexity while degrading "needle-in-a-haystack" exact recall on long contexts. Always run long-context retrieval evals before shipping KV quantization (Chapter 10).
+3. **Forgetting RoPE position consistency when sharing/evicting:** If you splice cached KV blocks incorrectly without preserving positional encodings (RoPE rotates Q and K by position), outputs silently turn into gibberish.
+4. **Slow sampling on huge vocabularies:** Llama-3 has a ~128k vocabulary. Naive CPU/Python top-p sorting over 128k floats per sequence per step adds surprising tail latency; production engines use fused GPU sampling kernels.
+
+</Callout>
+
+---
+
+## Papers to read
+
+- **Vaswani et al. — *Attention Is All You Need* (arXiv 1706.03762):** Original scaled dot-product attention and causal masking.
+- **Shazeer — *Fast Transformer Decoding: One Write-Head is All You Need* (arXiv 1911.02150):** Multi-Query Attention (MQA). Shows sharing K/V across heads slashes decode memory traffic.
+- **Ainslie et al. — *GQA: Training Generalized Multi-Query Transformer Models from Multi-Head Checkpoints* (arXiv 2305.13245):** Grouped-Query Attention — the standard inference-friendly middle ground between MHA and MQA.
+- **Kwon et al. — *PagedAttention / vLLM* (arXiv 2309.06180), Section 2:** Crisp explanation of KV cache growth and memory bottlenecks.
+
+---
+
+## Lab walkthrough: real measured output
+
+Run `make lab CH=02`. `pkg/toy` is a tiny 1-layer, 1-head causal attention model in pure Go with seeded weights. It asserts exact token equality between cached and naive decoding while counting multiply-add ops:
+
+<Measured source="make lab CH=02 (pkg/toy: 1 layer, 1 head, dim 16, vocab 50)">
+
+| gen tokens | cached ops | naive ops | ratio | outputs equal | cache bytes (fp16) |
+|---:|---:|---:|---:|:---:|---:|
+| 8 | 33,536 | 186,880 | 5.6× | true | 1,024 |
+| 32 | 99,200 | 1,710,080 | 17.2× | true | 2,560 |
+| 128 | 546,176 | 30,105,600 | 55.1× | true | 8,704 |
+| 256 | 1,600,896 | 161,398,784 | **100.8×** | true | 16,896 |
+
+</Measured>
+
+<CodeExcerpt code={toySrc} path="pkg/toy/toy.go" from="func (m *Model) Step(" title="Single decode step updating the KV cache" />
+
+---
+
+## Build it yourself
+
+Open <Source path="labs/02-kv-cache/exercise/exercise.go" /> and implement `Generate(m *toy.Model, prompt []int, n int) []int` using only the model's exported weights (`E`, `Wq`, `Wk`, `Wv`, `Wo`, `Out`) and your own K/V cache slices. Verify with:
+
+```bash
+make exercise CH=02   # compares generated tokens against reference across 5 seeds
+make solution CH=02   # checks the reference solution
+```
+
+**Extension idea:** Add a `Fork(prompt []int)` helper that generates two continuations sharing the prompt's KV cache slices, and count how many bytes you saved.
+
+---
+
+## Interview questions & model answers
+
+<details>
+<summary>Q1. What is stored in the KV cache, and why can't we also cache Q?</summary>
+
+For each token and each transformer layer, we store its projected Key ($k_i$) and Value ($v_i$) vectors across all KV heads. We **cannot** reuse old Query vectors ($q_i$) because future token $t$ computes its *own* query $q_t$ to ask "what past information do I need right now?" — and we never need $q_i$ again after position $i$ finishes emitting its output.
+
+</details>
+
+<details>
+<summary>Q2. Live math: compute the KV cache size for a 32-layer, 8-KV-head, 128-dim model at 16k context and batch 16 in FP16.</summary>
+
+$$\text{Per token} = 2 \times 32 \times 8 \times 128 \times 2 = 131{,}072\;\text{B} = 128\;\text{KiB}$$
+$$\text{Per 16k sequence} = 16{,}384 \times 128\;\text{KiB} = 2.0\;\text{GiB}$$
+$$\text{Batch 16} = 16 \times 2.0\;\text{GiB} = \mathbf{32\;\text{GiB}}$$
+Switching KV to FP8 halves that to **16 GiB**. Always say every factor out loud: `2 (K,V) × layers × kv_heads × head_dim × bytes`.
+
+</details>
+
+<details>
+<summary>Q3. Why does GQA help inference more than training?</summary>
+
+During training, all tokens of a sequence are processed in parallel in big compute-bound matmuls, and activations dominate memory (with gradient checkpointing options). During **autoregressive inference**, there is no parallelism along the sequence dimension in decode — KV cache dominates HBM capacity **and** decode memory-bandwidth reads. Shrinking $H_{kv}$ by 4–8× directly yields up to 4–8× more concurrent users and sharply lower KV read time.
+
+</details>
+
+<details>
+<summary>Q4. Why does per-token decode latency creep up as context length grows?</summary>
+
+Step time is $\max(T_{\text{compute}}, (\text{Weights} + \text{KV}_{\text{read}}) / B_{\text{eff}})$. Even though weight bytes are constant, $\text{KV}_{\text{read}}$ grows **linearly** with total active context tokens across the batch. At short context (1k), weights dominate; at long context (32k–128k), scanning the KV cache dominates HBM bandwidth and steadily slows ITL.
+
+</details>
+
+<details>
+<summary>Q5. What is the difference between prefill and decode from the KV cache's perspective?</summary>
+
+**Prefill** populates $N_{\text{prompt}}$ new entries into the KV cache in one parallel pass (compute-bound, writes dominate KV traffic). **Decode** appends 1 new entry per sequence and reads **all** previously cached entries on every step (memory-bound, reads dominate KV traffic).
+
+</details>
+
+<details>
+<summary>Q6. Does caching KV ever change the model's output mathematically?</summary>
+
+In exact arithmetic, **no** — outputs are bit-for-bit identical (proven by `pkg/toy`'s tests). In FP16/BF16 floating-point arithmetic on GPUs, minor rounding differences can appear due to matmul tile ordering, occasionally flipping a near-tie argmax token over long generations.
+
+</details>
+
+<details>
+<summary>Q7. Explain temperature, top-k, and top-p sampling in one minute.</summary>
+
+All three shape the final probability distribution derived from the last token's logits: **temperature** divides logits before softmax ($T<1$ sharpens toward greedy; $T>1$ flattens for diversity), **top-k** restricts sampling to the $k$ highest-probability tokens, and **top-p (nucleus)** dynamically picks the smallest top set whose cumulative probability reaches $p$ (adapting naturally to confident vs uncertain steps).
+
+</details>
+
+<details>
+<summary>Q8. How would you handle a user requesting a 128k-token context on a serving fleet built for 4k-token chat?</summary>
+
+Isolate long-context requests into a dedicated pool or enforce KV-aware admission caps so one 128k user (16 GiB KV on 8B FP16) cannot starve dozens of 4k users. Use FP8 KV cache, chunked prefill (to avoid stalling decoders), prefix caching (if repeated document Q&A), and consider context-parallel / sequence-parallel GPUs if single-GPU KV overflows.
+
+</details>

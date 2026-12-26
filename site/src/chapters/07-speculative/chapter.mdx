@@ -1,0 +1,234 @@
+import specSrc from '@repo/pkg/spec/spec.go?raw'
+import { SpeculativeDecoder } from './widgets/SpeculativeDecoder'
+
+# Speculative Decoding
+
+<Prereq>
+
+Builds on [Chapter 01](#/chapter/gpu-roofline) — specifically the fact that low-batch decode is **memory-bound**, leaving GPU compute units ~90–99% idle while weights stream from HBM.
+
+</Prereq>
+
+## The question first
+
+At batch size 1, an A100 reads 16 GB of weights to generate **just 1 token**. Verifying **5 tokens** in parallel costs almost the exact same ~10 ms!
+
+<Predict
+  id="ch07-spec"
+  question="If a tiny draft model guesses k=4 tokens ahead (at 5% of the target's step cost each) and each guess is accepted with probability α=0.8, roughly how much faster is generation — and does it change output quality?"
+  options={[
+    '~1.2× faster, with noticeable quality loss',
+    '~2.8× faster, with IDENTICAL exact target distribution',
+    '~4.0× faster, greedy only',
+    'Slower because running two models doubles memory reads',
+  ]}
+>
+
+**~2.80× faster — and mathematically IDENTICAL output distribution!**
+
+Using Leviathan et al.'s rejection-sampling rule, speculative decoding produces tokens distributed **exactly** like the target model $p(x)$ — changing *speed*, never *quality*. The catch? **It only works when the GPU has spare compute (low batch)!** At batch size 128+, verifying $k+1$ tokens crosses the ridge point and speculation actually **slows down** generation (0.76× at batch 256!).
+
+</Predict>
+
+## Backend intuition: CPU branch prediction + rollback
+
+Modern CPUs execute instructions speculatively down a predicted branch using idle execution units, check whether the prediction was right in parallel, keep the longest valid prefix, and squash/rollback the wrong tail.
+
+Speculative decoding is **branch prediction for transformers**:
+- **Draft model (or lookup/heads):** cheap branch predictor proposing $k$ candidate tokens $x_1, \dots, x_k$ with draft probabilities $q_1, \dots, q_k$.
+- **Target model:** verifies all $k+1$ positions in **one** parallel forward pass (just like a tiny prefill of length $k+1$!).
+- **Exactness check:** accepts the longest valid prefix, emits 1 bonus/corrected token from the target, and rolls back KV entries for any rejected draft tokens.
+
+---
+
+## Full theory: closed-form speedup, exactness proof, and batch crossover
+
+### 1. Expected tokens per verification round
+
+Assume each drafted token is accepted independently with probability $\alpha$. If the draft proposes $k$ tokens:
+- 0 accepted → target emits 1 correction token (yield = 1)
+- $i < k$ accepted → yield = $i + 1$ with probability $\alpha^i (1 - \alpha)$
+- All $k$ accepted → target emits 1 bonus token (yield = $k + 1$) with probability $\alpha^k$
+
+Summing the truncated geometric series gives Leviathan et al.'s closed form:
+
+$$\mathbb{E}[\text{tokens/pass}] = \frac{1 - \alpha^{k+1}}{1 - \alpha}$$
+
+Let $c$ be the cost of **one** draft step relative to one target step (e.g., $c = 0.05$ for a 20× smaller draft). One round costs $k \cdot c + 1$ target steps (assuming low batch where verifying $k+1$ tokens ≈ 1 target step). Therefore:
+
+$$\text{Speedup}(\alpha, k, c) = \frac{1 - \alpha^{k+1}}{(1 - \alpha)(k c + 1)}$$
+
+#### Worked example ($\alpha = 0.8,\; c = 0.05,\; k = 4$)
+- $\mathbb{E}[\text{tokens}] = \frac{1 - 0.8^5}{1 - 0.8} = \frac{1 - 0.32768}{0.2} = \mathbf{3.362\;\text{tokens/pass}}$
+- Round cost: $4(0.05) + 1 = 1.20$ target steps
+- Speedup: $3.362 / 1.20 = \mathbf{2.80\times}$!
+
+### 2. Proof of exactness (speculative sampling)
+
+For greedy decoding ($T=0$), simply accept draft token $x_i$ iff $x_i = \arg\max p_i$.
+For stochastic sampling ($T > 0$), given draft distribution $q(x)$ and target distribution $p(x)$:
+1. Sample candidate $x \sim q$.
+2. **Accept** $x$ with probability $\min\!\bigl(1,\; \frac{p(x)}{q(x)}\bigr)$.
+3. If **rejected**, resample from the normalized positive residual:
+   $$p'(y) = \frac{\max\bigl(0,\; p(y) - q(y)\bigr)}{\sum_z \max(0,\; p(z) - q(z))}$$
+
+**Proof that $P(\text{emit } y) = p(y)$:**
+- Probability of rejecting *any* token is $R = 1 - \sum_x q(x)\min(1, p(x)/q(x)) = 1 - \sum_x \min(q(x), p(x)) = \sum_x \max(0, p(x) - q(x))$.
+- Notice that $R$ cancels the exact denominator of $p'(y)$!
+- Therefore:
+  $$P(\text{emit } y) = \underbrace{\min(q(y), p(y))}_{\text{accepted}} + \underbrace{R \cdot \frac{\max(0, p(y) - q(y))}{R}}_{\text{resampled}} = p(y) \quad \blacksquare$$
+
+Every single emitted token follows the **exact** target distribution $p$ — even when the draft model is terrible (you just lose speed, never quality!).
+
+### 3. Why high batch kills speculative decoding
+
+At batch size $B$, plain decode pushes $B$ tokens; speculative verify pushes **$B(k+1)$** tokens!
+- At $B = 16$, $k = 4$: $16 \times 5 = 80$ tokens &lt; A100 ridge point (**96**) → verifying is STILL memory-bound → full **2.80× speedup**!
+- At $B = 64$, $k = 4$: $64 \times 5 = 320$ tokens ≫ 96 → **compute-bound!** Speedup plunges to **1.44×**.
+- At $B = 128$: **1.00×** (break-even).
+- At $B = 256$: **0.76×** (net slowdown!).
+
+---
+
+## Interactive explorer: batch crossover & rejection sampling proof
+
+1. On **Speedup & Batch Crossover**, drag **Batch size B** from `1` → `64` → `256` and watch the green bars shrink below the red `1.0× break-even` line!
+2. Switch to **Rejection Sampling Proof** and click **`+10,000 trials`** — watch the green **emitted** bars converge right onto the cyan **target p** bars even though draft **q** is badly biased!
+
+<SpeculativeDecoder />
+
+---
+
+## Comparing speculative variants in real systems
+
+| Variant | How draft tokens are proposed | Extra memory | Best use case |
+|---|---|---|---|
+| **Draft model** (e.g., 1B drafts 70B) | Separate small transformer from same tokenizer family | Draft weights + draft KV | General chat, coding; flexible |
+| **N-gram / Prompt lookup** | Copy matching token spans straight from the prompt/context | **0 bytes!** | Summarization, RAG extraction, code editing |
+| **Medusa** (arXiv 2401.10774) | Extra parallel decoding heads trained on target hidden states | Tiny (heads only) | Tree verification, no separate model |
+| **EAGLE / EAGLE-2** (arXiv 2401.15077) | Lightweight autoregressive head drafting at feature level | Small | Very high acceptance rate; widely deployed (verify latest EAGLE-3 details) |
+
+<Callout kind="real" title="vLLM, SGLang & TensorRT-LLM">
+
+Production engines gate speculation carefully: they support draft models, n-gram/prompt lookup, Medusa, and EAGLE variants, and often **disable or shorten $k$ adaptively** as batch size climbs so compute-bound peaks don't suffer regressions.
+
+</Callout>
+
+---
+
+## Failure modes & production gotchas
+
+<Callout kind="break" title="What breaks with speculative decoding">
+
+1. **Enabling speculation blindly at high QPS:** Under peak load, verifying $k+1$ tokens pushes batches into compute-bound territory and **lowers** fleet goodput while raising latency.
+2. **Tokenizer mismatch between draft & target:** Even a subtle special-token or vocab mismatch breaks alignment and drives $\alpha \to 0$.
+3. **Forgetting KV rollback on rejected tokens:** Rejected draft tokens wrote K/V slots into the cache; failing to truncate/rewind them leaks slots or corrupts attention.
+4. **Non-uniform step lengths breaking CUDA Graphs & batching:** When sequence A accepts 4 tokens and sequence B accepts 1 token in the same batch, the scheduler must pad/track ragged positions carefully.
+
+</Callout>
+
+---
+
+## Papers to read
+
+- **Leviathan, Kalman, Matias — *Fast Inference from Transformers via Speculative Decoding* (arXiv 2211.17192):** The original formulation, closed-form speedup, and rejection sampling algorithm.
+- **Chen et al. — *Accelerating Large Language Model Decoding with Speculative Sampling* (arXiv 2302.01318):** Concurrent independent discovery at DeepMind with clean proofs and LLM experiments.
+- **Cai et al. — *Medusa* (arXiv 2401.10774):** Multiple decoding heads + tree attention verification.
+- **Li et al. — *EAGLE* (arXiv 2401.15077):** Feature-level autoregressive drafting (check current EAGLE-2/3 papers for latest acceptance gains).
+
+---
+
+## Lab walkthrough: real measured output
+
+Run `make lab CH=07`:
+
+<Measured source="make lab CH=07 (pkg/spec: c=0.05 draft cost ratio)">
+
+| $\alpha$ \ $k$ | 1 | 2 | 3 | 4 | 6 | 8 | 12 | best $k$ |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0.30 | 1.24× | **1.26×** | 1.23× | 1.19× | 1.10× | 1.02× | 0.89× | 2 |
+| 0.50 | 1.43× | 1.59× | **1.63×** | 1.61× | 1.53× | 1.43× | 1.25× | 3 |
+| 0.70 | 1.62× | 1.99× | 2.20× | 2.31× | **2.35×** | 2.28× | 2.06× | 6 |
+| 0.80 | 1.71× | 2.22× | 2.57× | **2.80×** | 3.04× | **3.09×** | 2.95× | 8 |
+| 0.90 | 1.81× | 2.46× | 2.99× | 3.41× | 4.01× | 4.38× | **4.66×** | 13 |
+
+</Measured>
+
+Monte Carlo agreement ($\alpha = 0.8$): `k=4` simulated **3.367** vs closed form **3.362**.
+Batch-size crossover ($\alpha=0.8, k=4$, 8B/A100): `B=1` → **2.80×**, `B=16` → **2.80×**, `B=64` → **1.44×**, `B=128` → **1.00×**, `B=256` → **0.76×**.
+
+<CodeExcerpt code={specSrc} path="pkg/spec/spec.go" from="func SpeculativeSample(" title="The exact accept/reject + residual sampling rule" />
+
+---
+
+## Build it yourself
+
+Open <Source path="labs/07-speculative/exercise/exercise.go" /> and implement `Accept(r, p, q, x)`. The oracle runs **300,000 samples per case** and verifies the output histogram matches `p` within 0.6%.
+
+```bash
+make exercise CH=07
+make solution CH=07
+```
+
+---
+
+## Interview questions & model answers
+
+<details>
+<summary>Q1. Why does speculative decoding preserve exact output quality?</summary>
+
+Through rejection sampling: draft token $x \sim q$ is accepted with probability $\min(1, p(x)/q(x))$; on rejection we sample from $\text{norm}(\max(0, p - q))$. Algebraically, the total probability of emitting any token $y$ equals $\min(q(y), p(y)) + \max(0, p(y) - q(y)) = p(y)$ identically. (At temperature 0, it simply accepts iff the target's argmax matches the draft token.)
+
+</details>
+
+<details>
+<summary>Q2. When does speculative decoding hurt throughput instead of helping?</summary>
+
+Two regimes: (1) **High batch size**, where verifying $B(k+1)$ tokens pushes the target step across the GPU roofline ridge point into compute-bound territory (no more "free" verification!), and (2) **Low acceptance rate $\alpha$** or **expensive draft model $c$**, where draft steps cost more than the tokens they save.
+
+</details>
+
+<details>
+<summary>Q3. How do you choose the draft length $k$?</summary>
+
+Measure empirical acceptance rate $\alpha$ on your real production traffic (coding/JSON/RAG have high $\alpha$; creative prose has lower $\alpha$), measure relative draft cost $c$, and pick $k$ maximizing $(1-\alpha^{k+1}) / ((1-\alpha)(kc+1))$ — adjusted downward as batch size grows (or chosen dynamically using confidence scores / adaptive $k$).
+
+</details>
+
+<details>
+<summary>Q4. Compare separate draft model vs Medusa vs EAGLE vs prompt-lookup n-gram drafting.</summary>
+
+- **Draft model:** Easy to deploy off-the-shelf, uses extra HBM + KV cache, sensitive to tokenizer/distribution drift.
+- **N-gram / prompt lookup:** Zero extra memory, zero training, surprisingly big wins on code editing/RAG/summarization where output copies input spans.
+- **Medusa:** Lightweight extra heads on target hidden states, no separate model, requires head fine-tuning.
+- **EAGLE:** Feature-level autoregressive drafting head; achieves high acceptance rates with small overhead (verify latest version benchmarks before quoting numbers).
+
+</details>
+
+<details>
+<summary>Q5. What is the single biggest systems complication when adding speculative decoding to a continuous-batching scheduler?</summary>
+
+**Variable progress per sequence + KV rollback:** different sequences accept anywhere from 1 to $k+1$ tokens in the same iteration, requiring ragged KV-cache writes, rewinding rejected tail slots, dynamic block allocation, and careful memory accounting (draft KV + target KV).
+
+</details>
+
+<details>
+<summary>Q6. Why is speculative decoding so popular for coding assistants and real-time voice agents?</summary>
+
+Both are **strictly latency-sensitive (low batch / single-user TTFT+ITL)** and have **high predictability** (boilerplate syntax, tool calls, repeated context symbols), giving high $\alpha$ right in the low-batch regime where speculation shines at 2×–3×+ speedups!
+
+</details>
+
+<details>
+<summary>Q7. Does speculative decoding save GPU memory?</summary>
+
+No — it actually **increases** memory usage slightly (you must store the draft model's weights/heads and its KV cache, plus extra verification activation workspace). It trades spare compute (and a bit of memory) strictly for **lower latency**.
+
+</details>
+
+<details>
+<summary>Q8. Wait: if acceptance is 0% ($\alpha = 0$), why do we still get at least 1 token per round?</summary>
+
+Because the target model evaluates position 1 alongside the $k$ draft tokens! If the very first draft token is rejected, the target still emits its own resampled token at position 1 — guaranteeing **forward progress of ≥ 1 token per target pass**.
+
+</details>

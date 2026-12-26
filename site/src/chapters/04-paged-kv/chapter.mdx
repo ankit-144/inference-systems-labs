@@ -1,0 +1,226 @@
+import kvSrc from '@repo/pkg/kv/paged.go?raw'
+import { PagedKVVisualizer } from './widgets/PagedKVVisualizer'
+
+# PagedAttention: KV Memory as Virtual Memory
+
+<Prereq>
+
+Builds on [Chapter 02](#/chapter/kv-cache) (KV memory limits concurrency) and [Chapter 03](#/chapter/batching) (continuous batching admits/evicts requests dynamically).
+
+</Prereq>
+
+## The question first
+
+A request arrives with a 300-token prompt. The model's max context window is **4,096 tokens**, and the user did not set `max_tokens`. You have **64k token slots** of KV cache memory.
+
+<Predict
+  id="ch04-waste"
+  question="If you allocate a single contiguous KV buffer per request sized for the max length (4,096 tokens) to guarantee it won't overflow, how many sequences fit in 64k slots — and how much memory holds REAL tokens?"
+  options={[
+    '16 sequences, ~80% useful',
+    '16 sequences, ~9% useful (91% wasted!)',
+    '64 sequences, ~50% useful',
+    '175 sequences, ~97% useful',
+  ]}
+>
+
+**16 sequences, and only 8.7% of memory holds real tokens — 91.3% is pure waste!**
+
+With **PagedAttention** (fixed-size blocks of 16 tokens + per-sequence block tables), the exact same 64k-slot GPU fits **175 sequences (nearly 11× more concurrency!)** at **97.4% utilization**, with **zero** external fragmentation.
+
+</Predict>
+
+## Backend & OS intuition: virtual memory paging for GPUs
+
+If you took Operating Systems, you already know every single data structure in PagedAttention:
+
+| OS Virtual Memory | PagedAttention (vLLM) |
+|---|---|
+| Virtual address space | Logical token positions `0, 1, 2, ...` of one sequence |
+| Fixed-size **Page** (4 KiB) | Fixed-size **KV Block** (e.g., 16 tokens) |
+| Physical **Frame** in RAM | Physical KV block slot in HBM |
+| Per-process **Page Table** | Per-sequence **Block Table** (`logical_idx -> physical_id`) |
+| `fork()` with **Copy-on-Write** | Parallel sampling (`n=8`) / beam search / shared prefixes |
+| Page swap / OOM kill | **Preemption** (recompute or swap blocks to CPU RAM) |
+
+Before vLLM, LLM engines did `malloc(max_seq_len)` contiguously per request — creating three kinds of waste:
+1. **Internal fragmentation:** Reserved for 4,096 tokens, user stopped at 350.
+2. **Reservation waste:** Slots held idle for tokens not yet generated.
+3. **External fragmentation:** Free memory chopped into scattered holes too small for the next contiguous allocation (classic heap fragmentation).
+
+---
+
+## Full theory: fragmentation, block-size math, COW, and preemption
+
+### 1. Bounded waste formula
+
+Suppose a sequence holds $N$ tokens and block size is $B$ tokens:
+- Blocks allocated: $\lceil N / B \rceil$.
+- Wasted slots in the **last (partially filled) block**: between $0$ and $B - 1$, averaging $(B - 1)/2 \approx B/2$ tokens per sequence.
+
+Across $S$ active sequences:
+
+$$\text{Waste}_{\text{internal}} \approx \frac{S \cdot (B/2)}{\text{Total Slots}}$$
+
+#### Worked example: 64k slots, $B=16$ vs $B=128$, avg seq = 350 tokens
+- **$B = 16$:** avg waste = $7.5$ slots/seq → $7.5 / 357.5 \approx \mathbf{2.1\%}$ waste! (Actual `make lab CH=04` measurement: **2.2% waste, 175 seqs**.)
+- **$B = 128$:** avg waste = $63.5$ slots/seq → $63.5 / 413.5 \approx \mathbf{15.4\%}$ waste! (Actual measurement: **14.8% waste, 148 seqs**.)
+- **$B = 1$:** **0.0%** waste, but huge block-table metadata and terrible GPU memory coalescing (poor kernel efficiency).
+
+**Why $B = 16$ (or 16–32) is the sweet spot:** small enough to keep internal waste under ~3%, large enough for coalesced HBM loads in the attention kernel.
+
+### 2. Copy-on-Write (COW) for `n > 1` sampling and beam search
+
+When a user asks for **8 parallel completions** (`n=8`) of a 1,000-token prompt:
+- Without sharing: $8 \times 1{,}008 = \mathbf{8{,}064}$ slots allocated.
+- With PagedAttention `Fork()`: all 8 block tables point to the **exact same 63 physical blocks** with `ref_count = 8` → only **1,008 slots** used immediately after fork (**8× reduction!**).
+- As soon as sibling #2 appends token 1,001 to the shared *partial* tail block (`ref > 1`), the allocator triggers **Copy-on-Write**: allocate 1 new physical block, copy the partial block's tokens, decrement `ref` on the old block, update sibling #2's block table, and append.
+
+### 3. OOM is now a scheduling event: preemption
+
+Because blocks are allocated *on demand*, all running sequences can grow simultaneously until `free_blocks == 0`. A production engine **never crashes with CUDA OOM**. Instead it **preempts** a victim sequence (typically LIFO — the most recently admitted sequence with least work invested):
+
+1. **Recompute (default in modern vLLM for most setups):** Free the victim's blocks, move it back to `waiting`, and when memory opens up, re-prefill `prompt + already_generated_tokens` as one fast compute-bound pass.
+2. **Swap to CPU RAM:** Copy victim blocks over PCIe to pinned host memory, then copy back later. Wins when contexts are very long (recomputing 32k tokens is expensive!) and PCIe bandwidth is ample.
+
+To prevent thrashing at 100% full, engines keep a small **watermark** of free blocks before admitting newcomers.
+
+---
+
+## Interactive explorer: physical pool, block tables & COW
+
+Try this sequence:
+1. Click **`Fork COW`** on the newest sequence — notice **`Shared (ref > 1)`** lights up and **`Used / Total blocks`** stays **flat** (zero copies!).
+2. Click **`+1 tok`** on that forked sequence — watch a brand-new physical block appear only for its partial tail block while full prefix blocks stay shared!
+3. Switch **`Block size`** from `4` → `8` → `2` and compare **`Internal waste`** and **`Contiguous cap`**.
+
+<PagedKVVisualizer />
+
+---
+
+## How real systems implement PagedAttention
+
+<Callout kind="real" title="vLLM, SGLang & TensorRT-LLM">
+
+- **vLLM (SOSP 2023, arXiv 2309.06180):** First popularized PagedAttention (`--block-size 16`, `--gpu-memory-utilization 0.90`, `--preemption-mode recompute|swap`). Also notes that recomputing is often faster than CPU swap on modern GPUs for moderate sequence lengths because prefill is fast while PCIe is slow (verify for your hardware/context length).
+- **SGLang:** Uses paged KV pools underneath **RadixAttention** (Chapter 05), keeping reusable unpinned blocks in the radix tree instead of returning them straight to the free list.
+- **TensorRT-LLM:** Calls this **paged KV cache** paired with in-flight batching and custom FlashAttention-style paged kernels.
+- **Gather cost:** The attention kernel pays a small indirection lookup (`block_table[logical_block]`) to fetch physical K/V blocks. In practice this overhead is tiny compared to the massive batch-size win (2–4× higher throughput).
+
+</Callout>
+
+---
+
+## Failure modes & production gotchas
+
+<Callout kind="break" title="Preemption storms & memory traps">
+
+1. **Preemption livelock (thrashing):** If `max_num_seqs` is too aggressive and watermark is too tiny, the engine admits 64 requests that all grow into long replies, preempts #64, re-admits #64 when #63 finishes, and burns massive GPU compute recomputing KV over and over. Watch `num_preemptions_total`!
+2. **Double-free or ref-count leaks:** A single bug in client-disconnect cancellation or COW rollback leaks physical blocks permanently until the replica slowly shrinks to zero concurrency and stops serving. Always assert `free_blocks == total_blocks` in tests when idle!
+3. **Under-estimating non-KV memory during profiling:** CUDA Graphs, PyTorch caching allocator fragmentation, or LoRA adapters eat into the free HBM budget, causing a real CUDA OOM even when the block manager thinks blocks are free.
+
+</Callout>
+
+---
+
+## Papers to read
+
+- **Kwon et al. — *Efficient Memory Management for Large Language Model Serving with PagedAttention* (SOSP 2023, arXiv 2309.06180):** Must-read. Study Figure 2 (memory waste in prior systems: only ~20–40% useful KV; verify exact chart), Section 3 (PagedAttention & COW), and Section 4 (scheduling & preemption).
+- **OSTEP (*Operating Systems: Three Easy Pieces*), Chapters on Paging & Copy-on-Write:** Exact conceptual mirror of every mechanism here.
+
+---
+
+## Lab walkthrough: real measured output
+
+Run `make lab CH=04` (`64k` slot KV pool, requests 50–400 tokens, reserve=4,096):
+
+<Measured source="make lab CH=04 (pkg/kv: allocator comparison & end-to-end sim)">
+
+| allocator | sequences that fit | real tokens / memory | internal waste |
+|---|---:|---:|---:|
+| contiguous, reserve max (4,096) | 16 | **8.7%** | **91.3%** |
+| paged, block size = 1 | 179 | 99.2% | 0.0% |
+| paged, block size = 16 | **175** | **97.4%** | **2.2%** |
+| paged, block size = 32 | 170 | 95.5% | 4.2% |
+| paged, block size = 128 | 148 | 85.0% | 14.8% |
+
+</Measured>
+
+- **External fragmentation:** In the contiguous allocator kept 85–95% full, across **17,530 refused allocations**, the allocator still held an average of **6,764 free slots (~10% of memory)** — yet its largest contiguous hole was only **490 slots**!
+- **Copy-on-write:** 8 parallel samples of a 1,000-token prompt use **1,008 slots** right after fork (vs **8,064** copied). After 100 generated tokens each: **1,888 slots** vs **8,800**.
+- **End-to-end (40k KV tokens, 40 req/s):** `reserve` averages batch **8.9** at **713 tok/s** (E2E p99 **136.18 s**); `paged` averages batch **50.0** at **1,817 tok/s** (34 preemptions, E2E p99 **37.53 s**).
+
+<CodeExcerpt code={kvSrc} path="pkg/kv/paged.go" from="func (p *Paged) Append(" title="On-demand allocation + Copy-on-Write on shared tail block" />
+
+---
+
+## Build it yourself
+
+Open <Source path="labs/04-paged-kv/exercise/exercise.go" /> and implement `Allocator` (`New`, `Allocate`, `Append`, `Fork`, `Free`, `FreeBlocks`, `BlockTableLen`). The differential oracle runs **20 seeds × 3,000 random ops** against `pkg/kv.Paged` and checks zero block leaks at the end:
+
+```bash
+make exercise CH=04
+make solution CH=04
+```
+
+**Extension idea:** Add a `SwapOut(id)` / `SwapIn(id)` CPU swap pool and compare recompute latency vs PCIe swap latency across context lengths 512 → 16k.
+
+---
+
+## Interview questions & model answers
+
+<details>
+<summary>Q1. How does PagedAttention eliminate external fragmentation and slash internal waste?</summary>
+
+By partitioning KV cache into uniform **fixed-size physical blocks** (e.g., 16 tokens) and mapping each sequence's logical positions through a per-sequence **block table**. Because every block is identical in size, *any* free block can satisfy *any* request — making external fragmentation mathematically impossible. Blocks are allocated strictly on demand as tokens arrive, bounding internal waste to at most `block_size - 1` tokens per sequence (~8 tokens on average for `block_size=16`, ~2% waste).
+
+</details>
+
+<details>
+<summary>Q2. What happens when the GPU runs out of free KV blocks mid-decode?</summary>
+
+Instead of crashing with OOM, the scheduler triggers **preemption**: it pauses admitting newcomers, picks a victim sequence (often the newest/shortest-progress sequence), and either **frees its blocks and recomputes** `prompt + generated` later or **swaps its blocks to CPU RAM** over PCIe. A small free-block watermark prevents thrashing.
+
+</details>
+
+<details>
+<summary>Q3. Recompute vs Swap-to-CPU: when does each win?</summary>
+
+**Recompute** wins for short/medium contexts or when PCIe bandwidth is slow relative to GPU compute (prefill runs at high MFU and avoids CPU-GPU round-trips). **Swap** wins for very long contexts (where recomputing tens of thousands of tokens is very expensive) *and* when pinned host RAM + PCIe Gen5/NVLink-C2C bandwidth are fast enough to move the blocks quicker than re-prefilling.
+
+</details>
+
+<details>
+<summary>Q4. Walk through Copy-on-Write (COW) for `n=8` parallel sampling.</summary>
+
+Prefill computes the prompt KV once into physical blocks with `ref_count = 1`. Calling `Fork()` seven times copies only the lightweight block-table pointers and increments `ref_count` to 8 — zero HBM data copied. Full blocks remain permanently shared. When a sequence appends a token to a shared **partial** last block (`ref_count > 1`), it allocates 1 fresh physical block, copies the partial tokens, decrements the old block's ref count, updates its own table, and writes the new token.
+
+</details>
+
+<details>
+<summary>Q5. How do you choose `block_size`?</summary>
+
+It trades **memory efficiency** against **kernel efficiency**: smaller blocks (e.g., 1–8) cut internal waste (`~(B-1)/2` tokens/seq) but enlarge block tables and reduce memory coalescing/vectorization in attention kernels. Larger blocks (64–128) improve kernel tiling efficiency but waste ~15% of KV memory on short replies. **16 tokens** is a widely proven default (~2% waste, good coalescing).
+
+</details>
+
+<details>
+<summary>Q6. Why can a server reject a request even when 10% of KV memory is reported free?</summary>
+
+Two reasons: (1) in **contiguous** allocators, external fragmentation breaks free memory into holes smaller than the requested reservation (we measured 6,764 free slots with largest hole = 490!). (2) In **paged** allocators, a **watermark** intentionally reserves free blocks for already-running sequences to finish without preemption storms.
+
+</details>
+
+<details>
+<summary>Q7. What extra runtime cost does PagedAttention introduce?</summary>
+
+Three minor costs: (1) block-table lookup indirection inside the attention kernel (slightly more complex memory addressing), (2) small CPU bookkeeping overhead per iteration (alloc/free/ref-count/block-table copy to GPU), and (3) a small risk of preemption storms if concurrency is not watermarked. In practice, the 2–4× concurrency gain dwarfs these costs.
+
+</details>
+
+<details>
+<summary>Q8. How would you detect a KV block leak in production?</summary>
+
+Track `kv_used_blocks` alongside `running_seqs` and `prefix_cache_blocks`. Over time, when traffic drops to zero (or during a drain), `kv_used_blocks - prefix_cache_blocks` must return to **exactly 0**. A steadily rising baseline floor accompanied by shrinking peak concurrency and rising preemptions proves a ref-count or cancel-path leak.
+
+</details>

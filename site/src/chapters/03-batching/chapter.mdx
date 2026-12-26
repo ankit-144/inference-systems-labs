@@ -1,0 +1,222 @@
+import simSrc from '@repo/pkg/sim/engine.go?raw'
+import { BatchingTimeline } from './widgets/BatchingTimeline'
+
+# Static vs Continuous Batching
+
+<Prereq>
+
+Builds on [Chapter 01](#/chapter/gpu-roofline) (batching is nearly free below the ridge point) and [Chapter 02](#/chapter/kv-cache) (every sequence keeps its own KV cache).
+
+</Prereq>
+
+## The question first
+
+Your inference server forms a batch of **8 requests** and dispatches them to the GPU.
+- **1 request** wants **2,000 output tokens**.
+- **7 requests** finish after **20 output tokens**.
+
+<Predict
+  id="ch03-straggler"
+  question="Under naive static (request-level) batching, when do those 7 short requests return their answers, and when does request #9 enter the GPU?"
+  options={[
+    'Short requests leave at step 20; request #9 starts at step 21',
+    'Short requests wait until step 2,000; request #9 waits until step 2,000',
+    'Short requests leave at step 20, but GPU keeps padding their slots until 2,000',
+    'Timeout kicks in automatically at step 100',
+  ]}
+>
+
+Under naive static batching (like calling Hugging Face `model.generate()` on a padded batch tensor), **all 7 finished requests are trapped behind the 2,000-token straggler until step 2,000!** Even worse, 7 of the 8 GPU batch slots compute useless pad tokens for **99% of the batch's lifetime**, and request #9 sits in the queue the whole time.
+
+**Continuous (iteration-level) batching** (Orca, OSDI 2022) fixes this completely: the scheduler makes a fresh batch decision **after every single forward pass (iteration)**. Finished sequences leave the instant they hit EOS; waiting requests slide into freed slots on the very next step.
+
+</Predict>
+
+## Backend intuition: fixed train departures vs a turnstile
+
+- **Static batching** is a commuter train that refuses to open its doors until the single slowest passenger walks to the final station. Everyone else sits trapped onboard, and new passengers wait on the platform.
+- **Continuous batching** is a rolling queue of workers pulling one task unit (one token step) per tick. In Go terms, instead of `wg.Wait()` on a whole slice of goroutines before starting the next wave, you run an **event loop** that retires completed requests and admits new ones on every tick.
+
+This works cleanly for LLMs specifically because **attention is computed independently per sequence against its own KV cache**, while the linear projections (QKV, MLP, output) can trivially process any arbitrary bag of token vectors stacked into one matrix multiply!
+
+---
+
+## Full theory: latency metrics, queueing collapse, and the throughput plateau
+
+### 1. The four latency metrics every serving engineer speaks
+
+Never say "latency" in an LLM interview without naming which one:
+
+- **TTFT (Time To First Token):** `first_token_time - arrival_time`. Dominated by **queue wait + prefill time**. Controls perceived responsiveness.
+- **ITL (Inter-Token Latency) / TPOT (Time Per Output Token):** time gap between consecutive streamed tokens (`t_{i} - t_{i-1}`). Dominated by **decode step time** (and prefill stalls — Chapter 06!). Controls smooth streaming reading speed (~20–60 ms/token feels fast).
+- **E2E (End-to-End):** `last_token_time - arrival_time` $\approx \text{TTFT} + (N_{\text{out}} - 1) \times \text{TPOT}$.
+- **Goodput:** requests/second meeting *both* TTFT and ITL SLOs (Chapter 10).
+
+### 2. Why static batching plateaus under heavy tails
+
+Suppose output lengths are log-normal (very typical in real LLM traffic: lots of short 50-token answers, a few 1,500-token essays). With batch size $B$:
+
+$$\mathbb{E}\bigl[\max(L_1, \dots, L_B)\bigr] \gg \mathbb{E}[L_1]$$
+
+The **slot efficiency** of a static batch is:
+
+$$\eta_{\text{static}} = \frac{\sum_{i=1}^{B} L_i}{B \cdot \max_i L_i} = \frac{\bar{L}}{\max_i L_i}$$
+
+#### Worked example: 1 long (2,000 tok) + 7 short (20 tok)
+- Useful tokens generated: $2000 + 7 \times 20 = 2{,}140$
+- Slot-steps paid by static batch: $8 \times 2000 = 16{,}000$
+- Slot efficiency: $2140 / 16000 = \mathbf{13.4\%}$ — **86.6% wasted!**
+
+Meanwhile, under Little's Law ($L = \lambda W$), reducing effective service rate $\mu$ causes queue wait to blow up explosively as soon as arrival rate $\lambda$ approaches $\mu$:
+
+$$W_q \propto \frac{\rho}{1 - \rho} \quad \text{as } \rho = \frac{\lambda}{\mu} \to 1$$
+
+That is why in the measured table below, static batching hits a wall at **~780 tok/s** with **TTFT p50 = 32–48 seconds**, while continuous batching sustains **~1,800–2,000 tok/s** with **TTFT p50 = 40–60 milliseconds**!
+
+---
+
+## Interactive explorer: slot timeline
+
+Hit **▶ Play** below and watch both panels run on the exact same arriving requests:
+1. Default **`1 long + short`**: watch slots S1–S5 turn grey (dead) in Static while Continuous immediately refills them with queued requests #6..#13.
+2. Switch to **`Uniform`**: when every request has the exact same length, static and continuous converge — proving tail variance is the killer!
+3. Increase **`Straggler length`** from 6 → 24 and watch Static TTFT collapse while Continuous barely blinks.
+
+<BatchingTimeline />
+
+---
+
+## How real systems do iteration-level scheduling
+
+<Callout kind="real" title="Orca, vLLM, TensorRT-LLM & SGLang">
+
+- **Orca (OSDI 2022):** Introduced *iteration-level scheduling* and *selective batching* (batch all token projections together, split attention per sequence).
+- **vLLM:** Runs continuous batching controlled by `max_num_seqs` (slot cap) and `max_num_batched_tokens` (step token cap). Every step, completed requests free their KV blocks (Chapter 04) immediately and newly admitted requests join.
+- **TensorRT-LLM:** Calls the exact same mechanism **in-flight batching**.
+- **Two immediate new problems created by continuous batching:**
+  1. **Memory fragmentation:** Requests arrive and leave at unpredictable lengths → solved by **PagedAttention** (Chapter 04).
+  2. **Prefill stalls:** Admitting a huge new prompt mid-decode pauses all currently streaming users → solved by **Chunked Prefill** (Chapter 06).
+
+</Callout>
+
+---
+
+## Failure modes & production gotchas
+
+<Callout kind="break" title="What breaks with continuous batching">
+
+1. **Starvation under shortest-job-first (SJF) scheduling:** Ordering the waiting queue by shortest prompt cuts median TTFT, but long prompts starve forever during peak traffic. Use **aging** (boost priority with wait time) or fair classes.
+2. **Unbounded queue latency ("death spiral"):** Even continuous batching is a queue. Past saturation (see `40 req/s` below!), TTFT explodes to 15+ seconds. Always enforce a **bounded queue + fast `429 Retry-After`** (Chapter 12).
+3. **Mixing different LoRA adapters / models blindly:** If sequences require different weights, naive continuous batching fails; engines need either separate pools or specialized multi-LoRA kernels (e.g., Punica/S-LoRA style).
+
+</Callout>
+
+---
+
+## Papers to read
+
+- **Yu et al. — *Orca: A Distributed Serving System for Transformer-Based Generative Models* (OSDI 2022):** The seminal continuous batching paper introducing iteration-level scheduling and selective batching.
+- **Kwon et al. — *vLLM / PagedAttention* (arXiv 2309.06180), Section 4:** Shows how iteration-level scheduling composes with paged KV memory and preemption.
+- **Anyscale blog — *"How continuous batching enables 23x throughput in LLM inference"*:** Great visual intuition (always treat "23×" as specific to their workload's tail distribution, not a universal constant).
+
+---
+
+## Lab walkthrough: real measured output
+
+Run `make lab CH=03` (Llama-8B on A100, 64 slots, paged KV, prompt median 300, output median 150, log-normal tails, 600 requests):
+
+<Measured source="make lab CH=03 (pkg/sim: static vs continuous)">
+
+| req/s | policy | tok/s | TTFT p50 | TTFT p99 | E2E p50 | E2E p99 | avg batch |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 2 | static | 420 | 5.12 s | 23.26 s | 7.81 s | 28.33 s | 6.5 |
+| 2 | continuous | 433 | **0.04 s** | **0.24 s** | **1.83 s** | **13.23 s** | 5.1 |
+| 5 | static | 779 | 32.29 s | 45.46 s | 34.34 s | 51.40 s | 17.8 |
+| 5 | continuous | 1,013 | **0.04 s** | **0.24 s** | **2.22 s** | **15.73 s** | 14.4 |
+| 10 | static | 743 | 48.45 s | 104.76 s | 51.64 s | 108.00 s | 17.4 |
+| 10 | continuous | **1,818** | **0.06 s** | **0.37 s** | **3.34 s** | **21.27 s** | 39.0 |
+| 20 | static | 830 | 70.51 s | 122.65 s | 73.11 s | 124.47 s | 19.5 |
+| 20 | continuous | 2,009 | 8.94 s | 20.00 s | 13.83 s | 34.05 s | 49.9 |
+| 40 | static | 803 | 83.68 s | 134.82 s | 86.18 s | 139.95 s | 18.7 |
+| 40 | continuous | 2,024 | 15.84 s | 34.02 s | 20.56 s | 43.86 s | 50.8 |
+
+</Measured>
+
+*Honest caveat:* `pkg/sim` actually stops computing finished sequences in a static batch early (real padded static batches still pay full compute for dead slots), so these numbers **flatter** static batching! Real-world gaps are even larger. Note the exact measured output printed by `make lab CH=03` covers rates 2, 5, 10, 20, 30, 40 req/s.
+
+<CodeExcerpt code={simSrc} path="pkg/sim/engine.go" from="// ---- admission ----" title="Admission rule differentiating static vs continuous" />
+
+---
+
+## Build it yourself
+
+Open <Source path="labs/03-batching/exercise/exercise.go" /> and implement `StaticFinish` and `ContinuousFinish` over a unit-time step model. Run:
+
+```bash
+make exercise CH=03
+make solution CH=03
+```
+
+**Extension idea:** Modify `pkg/sim/engine.go` to sort `waiting` shortest-prompt-first instead of FIFO, re-run `make lab CH=03`, and observe how p50 drops while p99 explodes (starvation!).
+
+---
+
+## Interview questions & model answers
+
+<details>
+<summary>Q1. Explain continuous batching and why it beats static batching by multiples.</summary>
+
+Static batching groups requests at the request level and holds every slot until the longest sequence finishes. Because LLM output lengths have heavy right tails (e.g., 20 tokens vs 2,000 tokens), most slots sit idle while new arrivals queue. Continuous (iteration-level) batching re-evaluates the batch **after every single forward step**: finished sequences exit immediately on EOS and waiting requests take their slots on the next tick. It works cheaply because decode steps are memory-bound (Chapter 01) and attention operates independently per sequence over each sequence's KV cache.
+
+</details>
+
+<details>
+<summary>Q2. What limits the maximum batch size inside a continuous-batching engine?</summary>
+
+Four caps: (1) **KV cache capacity** (Chapter 04 — usually the tightest wall at long contexts), (2) **Configured slot cap** (`max_num_seqs`), (3) **Per-step token budget** (`max_num_batched_tokens`, Chapter 06), and (4) **Latency SLOs** (adding sequences past the ridge point degrades ITL for every active user).
+
+</details>
+
+<details>
+<summary>Q3. Throughput jumped 2× after raising `max_num_seqs`, yet p99 ITL regressed badly. Why?</summary>
+
+Two causes: (1) Bigger batches cross closer to (or past) the compute ridge point and inflate KV read traffic, lengthening every decode step; and (2) More admitted newcomers trigger more frequent **prefill steps**, stalling decoders unless chunked prefill or disaggregation is enabled (Chapters 06 & 09).
+
+</details>
+
+<details>
+<summary>Q4. Compare FIFO vs Shortest-Job-First vs Weighted Fair Queueing for LLM admission.</summary>
+
+- **FIFO:** Simple, starvation-free, poor median latency when huge prompts sit ahead of tiny ones.
+- **SJF:** Minimizes average wait time, **starves long requests** under sustained load (disastrous p99).
+- **Weighted Fair Queueing / Priority Classes with Aging:** Separates interactive chat from batch jobs, prevents noisy tenants from monopolizing slots, and uses aging to guarantee bounded wait even for long prompts.
+
+</details>
+
+<details>
+<summary>Q5. Why does `pkg/sim` show continuous batching TTFT jumping from 0.06 s at 10 req/s to 15.8 s at 40 req/s?</summary>
+
+Because continuous batching improves service capacity ($\mu$), not infinite capacity. Once offered load $\lambda$ exceeds saturation ($\rho \ge 1$), the waiting queue grows without bound (classic queueing explosion). The fix is **bounded-queue admission control** returning fast `429 Too Many Requests` + `Retry-After` (Chapter 12) plus autoscaling (Chapter 09).
+
+</details>
+
+<details>
+<summary>Q6. What is selective batching in Orca?</summary>
+
+In a transformer step with mixed sequences (some in prefill, some at decode step 50, some at decode step 800), linear layers (QKV, MLP, LM head) do **not** depend on sequence position or length — they can be stacked into one dense GEMM. Only the attention operator differs per sequence length/KV cache, so Orca applies batching selectively to the linear layers while handling attention per sequence (later vectorized further via PagedAttention/FlashDecoding).
+
+</details>
+
+<details>
+<summary>Q7. Why can't you trivially batch requests for different base models together?</summary>
+
+Because batching amortizes **reading the exact same weight matrices** from HBM. Different models have different weights (and often different shapes/tokenizers), so you'd have to read both models' weights anyway. Exceptions exist for **shared base model + small LoRA adapters**, where specialized kernels run the shared base GEMM once and apply tiny per-request adapter deltas.
+
+</details>
+
+<details>
+<summary>Q8. When would static batching actually perform close to continuous batching?</summary>
+
+When all requests have nearly **identical prompt and output lengths** — for example, fixed-length offline classification, embedding jobs, or batch scoring with `max_tokens=1`. The moment output length variance appears, continuous batching dominates.
+
+</details>

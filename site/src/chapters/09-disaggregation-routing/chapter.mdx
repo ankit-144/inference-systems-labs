@@ -1,0 +1,227 @@
+import fleetSrc from '@repo/pkg/fleet/fleet.go?raw'
+import { FleetRouterAutoscaler } from './widgets/FleetRouterAutoscaler'
+
+# Disaggregation, LLM Routing & Autoscaling
+
+<Prereq>
+
+Builds on [Chapter 05](#/chapter/prefix-cache) (warm prefix caches live per replica), [Chapter 06](#/chapter/chunked-prefill) (prefill and decode fight on colocated GPUs), and your existing distributed-systems load balancing intuition!
+
+</Prereq>
+
+## The question first
+
+Your fleet has 4 identical GPU replicas serving a chat/RAG app with shared system prompts. A normal L7 load balancer (nginx / Envoy) sits in front doing Round-Robin or Least-Requests.
+
+<Predict
+  id="ch09-router"
+  question="Why does a standard L7 load balancer perform badly for LLM inference fleets?"
+  options={[
+    'HTTP/2 framing overhead is too high for SSE tokens',
+    'Request cost varies by 100× (prompt + output tokens) AND replicas hold stateful warm prefix caches!',
+    'GPUs cannot accept concurrent TCP connections',
+    'Round-robin violates causal attention order',
+  ]}
+>
+
+**Two fundamental mismatches:**
+1. **100× request cost variance:** Request A is 50 tokens; Request B is 8,000 tokens. "Least-requests" treats them as equal! An LLM router must track **outstanding tokens + KV pressure**.
+2. **Stateful warm prefix caches:** Blind round-robin scatters the same system prompt across all 4 replicas — shrinking effective cache size and burning prefill compute repeatedly. An LLM router needs **prefix-affinity routing with load-aware overflow**.
+
+</Predict>
+
+## Backend intuition: sticky shards + read/write pool separation
+
+You have seen BOTH patterns in classic backend architecture:
+- **Prefix-affinity routing with bounded load** = consistent hashing to keep hot L1/Redis caches warm, *with overflow* when a celebrity key melts one shard.
+- **Prefill/Decode (P/D) disaggregation** = CQRS / separating OLTP writes from OLAP analytics onto independent pools so heavy scans never stall low-latency reads.
+- **GPU autoscaling** = scaling a StatefulSet whose container image + 140 GB model weights take **2–5 minutes** to cold-start! Reactive Kubernetes CPU-HPA fails completely here.
+
+---
+
+## Full theory: routing policies, P/D disaggregation & cold-start math
+
+### 1. Comparing the four LLM routing policies
+
+| Policy | Signal needed | Pros | Failure mode |
+|---|---|---|---|
+| **Round-Robin** | None | Zero state, trivial | Ignores 100× length skew & destroys prefix cache locality |
+| **Least-Requests** | In-flight count | Simple | Treats a 50-tok req = 10k-tok req; cold-misses prefix cache |
+| **Least-Tokens** | Outstanding prompt + est. decode tokens | Balances actual GPU work & KV pressure | Still cold-misses shared system prompts |
+| **Prefix-Affinity + Bounded Load** | Prefix hash/tree + outstanding tokens | High cache hit rate **without** hot-spotting | Needs fallback threshold `load <= 1.5 × minLoad` + router cache sync |
+
+### 2. Prefill/Decode Disaggregation (DistServe, Splitwise, Mooncake)
+
+Recall the core conflict:
+- **Prefill** is **compute-bound**, wants high MFU, sets **TTFT**.
+- **Decode** is **memory-bandwidth-bound**, wants steady ITL, sets **TPOT**.
+
+In **disaggregated serving**, you split the fleet into two pools:
+1. **Prefill pool ($P$ nodes):** processes prompt once, produces initial KV cache, streams KV tensors over RDMA/NVLink to a Decode node.
+2. **Decode pool ($D$ nodes):** ingests KV blocks and runs pure decode loops with **zero prefill stalls**!
+
+#### Worked KV transfer math (Llama-8B FP16, 4,000-token prompt)
+- KV size: $4000 \times 128\;\text{KiB} = \mathbf{500\;\text{MiB}}$!
+- Over **25 Gbps TCP** (~3.125 GB/s): $524\;\text{MB} / 3.125\;\text{GB/s} \approx \mathbf{168\;\text{ms}}$ (painful — kills TTFT!).
+- Over **200 Gbps InfiniBand/RDMA** (~25 GB/s): $\mathbf{21\;\text{ms}}$ (viable!).
+- Over **NVLink** (~450 GB/s): $\mathbf{1.2\;\text{ms}}$ (virtually invisible!).
+
+*(Note: Llama-70B FP16 at 320 KiB/tok is 2.5× larger — making fast RDMA/NVLink + FP8 KV transfer mandatory!)*
+
+### 3. Why GPU autoscaling lags & flaps
+
+Suppose loading weights + compiling CUDA Graphs takes $T_{\text{cold}} = 3\text{–}5\;\text{minutes}$.
+- Reactive scaling at 100% utilization guarantees **3–5 minutes of SLO breaches** on every burst!
+- Scaling down the instant load dips causes **flapping** (kill GPU at minute 5, traffic returns at minute 6, pay 3-min cold start all over again!).
+- **The production recipe:**
+  1. Scale on **queue depth / waiting tokens / KV utilization / TTFT**, *never* CPU or GPU utilization (decode GPU util is often ~100% even at batch 1!).
+  2. Maintain **headroom** (target ~70% capacity) so sudden bursts are absorbed while new replicas boot.
+  3. **Hysteresis + cooldown + scale-down streak:** scale up fast, scale down slowly (drain active SSE streams cleanly!).
+  4. **Weight caching:** pre-pull images & stream weights from local NVMe / fast cluster cache (e.g., Run:ai/Tensorizer/S3-accelerated loaders) to cut cold start from 5 min → &lt; 45 s.
+
+---
+
+## Interactive explorer: router & cold-start autoscaler
+
+1. On **4-Replica Router**, notice **Replica #0** has `SYS-A` warm **and** 9,400 outstanding tokens. Click **`+ SYS-A (1.6k)`** under `Prefix-Affinity` — watch it **overflow to Replica #2** (also warm, much lighter!) instead of melting Replica #0!
+2. Switch to **Autoscaler & Cold Start**, set **Target util = 100%** and **Cooldown = 0 min** — watch **Flaps** and **Breach mins** jump. Then lower target util to **70%** and cooldown to **6 min** to stabilize capacity!
+
+<FleetRouterAutoscaler />
+
+---
+
+## How real systems deploy fleets
+
+<Callout kind="real" title="vLLM Production Stack, llm-d, NVIDIA Dynamo, SGLang Router">
+
+Modern serving control planes (always verify current project docs & APIs — this ecosystem evolves fast!) converge on the exact architecture in this chapter:
+- **SGLang Router:** Rust cache-aware router maintaining an approximate radix tree of replica prefixes with load-balanced overflow.
+- **vLLM Production Stack / llm-d / NVIDIA Dynamo:** Kubernetes-native gateways implementing token-aware scheduling, KV-cache-event-aware routing, disaggregated P/D connectors (e.g., Nixl/NCCL/Mooncake-style KV transfer), and SLO-driven autoscaling.
+- **Ray Serve / KServe:** Higher-level model deployment & autoscaling orchestrators supporting request-queue signals and scale-to-zero/warm-pool management.
+
+</Callout>
+
+---
+
+## Failure modes & production gotchas
+
+<Callout kind="break" title="Fleet-level outage patterns">
+
+1. **Celebrity prefix hot-spotting:** All enterprise users share one giant prompt prefix; strict hash routing slams 1 replica to 100% KV while 7 replicas sit idle. Always bound affinity by `load <= k * minLoad` (or replicate hot prefixes dynamically!).
+2. **Wrong P:D pool ratio:** In our `make lab CH=09` measurement below, `1P+3D` collapses goodput to **1.0%** (TTFT p99 = **42.75 s**!) because 1 prefill GPU can't feed 3 decode GPUs!
+3. **Slow KV transfer link ruining disaggregation:** Running P/D over slow TCP turns KV transfer into a giant TTFT tax.
+4. **Autoscaling on `DCGM_FI_DEV_GPU_UTIL`:** A single decode request saturates GPU SM occupancy — GPU% reads high even when the replica is nearly empty. Scale on **waiting tokens + KV% + SLO attainment**.
+
+</Callout>
+
+---
+
+## Papers to read
+
+- **Zhong et al. — *DistServe: Disaggregating Prefill and Decoding for Goodput-optimized Large Language Model Serving* (OSDI 2024, arXiv 2401.09670):** Formalizes goodput-optimal P/D placement and shows why independent parallelism/batching wins.
+- **Patel et al. — *Splitwise: Efficient Generative LLM Inference Using Phase Splitting* (arXiv 2311.18677):** Hardware-heterogeneous P/D pools (e.g., H100 prefill, A100 decode).
+- **Qin et al. — *Mooncake: A KVCache-centric Disaggregated Architecture for LLM Serving* (arXiv 2407.00079):** Disaggregated KV-cache pool spanning HBM/DRAM/SSD with cache-aware scheduling.
+
+---
+
+## Lab walkthrough: real measured output
+
+Run `make lab CH=09`:
+
+<Measured source="make lab CH=09 (pkg/fleet: 4-replica routing, 12 prefixes × 1200 tok)">
+
+| policy | tok/s | TTFT p50 | TTFT p99 | E2E p99 | prefix hit | imbalance |
+|---|---:|---:|---:|---:|---:|---:|
+| round-robin | 1,923 | 0.629 s | 1.631 s | 9.19 s | 69.3% | 1.03× |
+| least-requests | 1,938 | 0.599 s | 1.824 s | 9.32 s | 69.5% | 1.06× |
+| least-tokens | 1,948 | 0.485 s | 1.305 s | 9.54 s | 69.3% | 1.01× |
+| **prefix-affinity** | **1,954** | **0.461 s** | **1.280 s** | **9.12 s** | **72.0%** | 1.15× |
+
+</Measured>
+
+<Measured source="make lab CH=09 (colocated chunked-512 vs disaggregated P:D across 4 GPUs)">
+
+| topology | TTFT p50 | TTFT p99 | ITL p99 ms | goodput% | KV xfer ms |
+|---|---:|---:|---:|---:|---:|
+| colocated (chunk 512) | 0.207 s | 2.303 s | 53.0 | 74.8% | 0.0 |
+| 1P+3D (25Gbps TCP) | 20.115 s | 42.750 s | 12.1 | **1.0%** | 60.5 |
+| 2P+2D (25Gbps TCP) | 3.013 s | 5.833 s | 16.1 | 11.2% | 60.5 |
+| 2P+2D (200Gbps RDMA) | 2.930 s | 5.621 s | 16.8 | 13.2% | 8.0 |
+| **3P+1D (200Gbps RDMA)** | 0.260 s | **1.095 s** | **30.2** | **75.8%** | 8.0 |
+
+</Measured>
+
+**Autoscaler (3-min cold start, 30-min bursty trace):** Reactive scaling flapped **7 times** with **9 breach minutes** (125 GPU-mins). Hysteresis + 30% headroom cut flaps to **5** and breach minutes to **7** (at the cost of **210 GPU-mins** — the explicit reliability-vs-cost trade-off!).
+
+<CodeExcerpt code={fleetSrc} path="pkg/fleet/fleet.go" from="case PrefixAffinity:" title="Prefix affinity with bounded-load overflow" />
+
+---
+
+## Build it yourself
+
+Open <Source path="labs/09-disaggregation-routing/exercise/exercise.go" /> and implement `PickLeastTokens` and `PickPrefixAware`. Run:
+
+```bash
+make exercise CH=09
+make solution CH=09
+```
+
+---
+
+## Interview questions & model answers
+
+<details>
+<summary>Q1. What must an LLM router know that a standard L7 load balancer does not?</summary>
+
+(1) **Token-weighted load** (outstanding prompt + estimated decode tokens, not request count), (2) **KV cache utilization & queue depth** per replica (to steer away from imminent preemption storms), (3) **Prefix cache locality** (which replica already holds the warm prefix), and (4) **Model/LoRA residency** and SLO priority class.
+
+</details>
+
+<details>
+<summary>Q2. Explain prefix-affinity routing with bounded load. Why do you need the overflow factor?</summary>
+
+Route requests matching prefix `P` to the warm replica holding `P` *only if* `replica.load <= maxLoadRatio * minLoad` (e.g., 1.25×–1.5×). Without the overflow bound, a viral system prompt pins 100% of traffic onto one replica — creating a hot-spot queue collapse while peer GPUs sit idle.
+
+</details>
+
+<details>
+<summary>Q3. When is P/D disaggregation worth the operational complexity over colocated chunked prefill?</summary>
+
+Disaggregation pays off when: (1) prompts are long and create severe interference, (2) TTFT and ITL SLOs are both tight (e.g., TTFT &lt; 300 ms AND ITL &lt; 25 ms), (3) you have **fast inter-node KV bandwidth** (RDMA/InfiniBand/NVLink — NOT slow TCP), and (4) you have enough GPUs (typically ≥ 8–16+) to size P and D pools independently without rounding waste.
+
+</details>
+
+<details>
+<summary>Q4. Why did `1P+3D` fail catastrophically (1% goodput) in Lab 09?</summary>
+
+Long-prompt workloads are **prefill-compute-heavy** (1,400 prompt tokens vs 150 decode tokens!). Giving only 1 GPU to prefill created an instant bottleneck queue (TTFT p99 = 42.75 s) while the 3 decode GPUs sat almost empty (ITL = 12 ms). Matching the pool ratio to the workload (`3P+1D`) immediately lifted goodput from **1.0% → 75.8%**.
+
+</details>
+
+<details>
+<summary>Q5. Why shouldn't you autoscale LLM GPUs on CPU% or raw GPU SM utilization?</summary>
+
+CPU stays mostly idle while waiting on GPU kernels, and GPU SM/util metrics often look near-100% during memory-bound decode even with tiny batch sizes. Autoscale on **leading saturation signals**: waiting queue depth/tokens, KV cache utilization %, and live TTFT/ITL SLO headroom.
+
+</details>
+
+<details>
+<summary>Q6. How do you mitigate 3–5 minute GPU cold starts during traffic spikes?</summary>
+
+Layer four defenses: (1) **Warm headroom buffer** (target 65–75% util), (2) **Predictive scaling** for known diurnal traffic ramps, (3) **Fast weight loading** (pre-baked NVMe images, parallel range-reads from cluster object storage, cached CUDA Graphs), and (4) **Graceful drain + hysteresis cooldowns** so replicas aren't killed prematurely before a rebound.
+
+</details>
+
+<details>
+<summary>Q7. How does a router handle scale-down without killing mid-stream SSE users?</summary>
+
+Mark the draining replica `unschedulable` in the router registry so zero *new* requests land on it, allow all in-flight SSE streams to finish generating (with a generous termination grace period, e.g., 60–120 s), and only terminate the pod once `running_seqs == 0` (matching `miniserve`'s `Shutdown(ctx)` in Chapter 12!).
+
+</details>
+
+<details>
+<summary>Q8. Power-of-two choices vs global state sync in an LLM router?</summary>
+
+With hundreds of replicas and multiple stateless router pods, broadcasting global per-millisecond KV state to every router doesn't scale effortlessly. **Power-of-two choices (P2C)** picks 2 candidate replicas (or warm-prefix candidate + 1 random peer) and routes to the lighter one using cached/Piggybacked load headers — near-optimal balance with minimal coordination.
+
+</details>

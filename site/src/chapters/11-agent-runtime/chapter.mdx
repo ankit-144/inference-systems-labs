@@ -1,0 +1,222 @@
+import agentSrc from '@repo/pkg/agent/agent.go?raw'
+import { AgentRuntimeStepper } from './widgets/AgentRuntimeStepper'
+
+# Agent Runtime: Durable Loops, Leases & Fencing
+
+<Prereq>
+
+Direct bridge from your distributed-systems & Go backend background (queues, visibility timeouts, FluxKV, event logs) into the **agent runtime** layer of AI systems!
+
+</Prereq>
+
+## The question first
+
+An autonomous coding/research agent run takes **40 minutes**, executes **60 side-effecting tool calls** (creating PRs, running SQL queries, charging/refunding APIs), and makes **25 LLM requests**.
+
+At **minute 31**, the worker pod gets OOM-killed or preempted!
+
+<Predict
+  id="ch11-crash"
+  question="What happens to those 31 minutes of work — and what is the scariest bug if worker-1 wasn't actually dead, just frozen in a 20-second GC pause?"
+  options={[
+    'Start the entire 40-minute run over from step 1',
+    'Replay from an append-only event log + idempotency keys — and use monotonic FENCING TOKENS to stop zombie worker-1 from corrupting state!',
+    'Keep everything in Redis with a 5-second TTL and pray',
+    'Use TCP keepalive between the worker and Postgres',
+  ]}
+>
+
+**Two separate disasters:**
+1. **Worker death (crash):** Without durable event sourcing, you lose 31 minutes of token spend *and* risk re-executing 60 side-effecting tools! With an **append-only event log + idempotency keys**, worker-2 replays completed steps with **0 duplicate tool calls** and finishes steps 19–25 cleanly.
+2. **Zombie worker (GC pause / network partition):** Worker-1 freezes past its lease TTL. Worker-2 legitimately takes over. Then worker-1 wakes up and writes a stale result! **Leases alone do NOT stop this — only monotonic fencing tokens checked by the storage layer do** (Kleppmann).
+
+</Predict>
+
+## Backend intuition: Temporal / Kafka event sourcing + Gray-Cheriton leases
+
+An agent runtime is **not** a magic AI invention — it is a classic **durable workflow engine** wrapped around an LLM API loop:
+- **Durable state machine** = Temporal / Cadence / Kafka append-only event log.
+- **Worker ownership** = Gray & Cheriton leases (SOSP 1989) with heartbeat renewal + **monotonic fencing token**.
+- **Tool safety** = Stripe-style `Idempotency-Key` headers + write-ahead intent records for non-idempotent APIs.
+- **Multi-tenancy** = weighted fair queueing + per-tenant token budgets + DLQ for poison runs.
+
+---
+
+## Full theory: durable replay, fencing tokens, and idempotency classes
+
+### 1. The append-only event log
+
+Before acting on any model response or tool output, append an immutable event to durable storage:
+
+```text
+0: run_started     {input, tenant_id, budget_usd}
+1: model_call      {step=1, prompt_hash, response_raw, tokens_in/out}
+2: tool_intent     {step=1, tool="create_pr", idempotency_key="run42:s1:t0"}
+3: tool_result     {step=1, status="ok", output_ref="s3://..."}
+4: model_call      {step=2, ...}
+```
+
+On crash recovery, worker-2 reads the event log for `run42`, rebuilds in-memory state deterministically, **skips every step whose `tool_result` is already recorded**, and resumes at the next unfinished step!
+
+### 2. Why leases fail without fencing tokens
+
+Suppose worker-1 acquires lease on `run42` with `TTL = 10s`.
+1. At `t = 0`, lease is granted to **worker-1** with **`fence_token = 1`**.
+2. At `t = 2`, worker-1 hits a **15-second stop-the-world GC pause** (or OS stall / network hiccup).
+3. At `t = 10`, the lease expires. At `t = 11`, **worker-2** acquires the lease with **`fence_token = 2`**.
+4. At `t = 17`, worker-1 wakes up — **it STILL thinks its lease is valid!** — and sends a write with `fence_token = 1`.
+5. **The storage layer checks:** `incoming_token (1) >= high_water_token (2)` → **FALSE! Rejected!**
+
+Remember the golden rule: *the fencing check MUST live inside the storage/database transaction itself, NOT merely inside the lock service!*
+
+### 3. Side-effect classification for tool calls
+
+| Class | Examples | Safe retry rule |
+|---|---|---|
+| **Read-only** | `read_file`, `search_docs`, `SELECT` | Retry freely with backoff + timeout |
+| **Idempotent write** | `PUT s3://...`, `UPSERT`, Stripe API w/ `Idempotency-Key` | Pass deterministic key `runID:step:callIdx`; cache result forever |
+| **Non-idempotent write** | `send_email`, `POST /slack`, legacy charge API | Record **`tool_intent` BEFORE calling**, verify external state before retry (**check-before-retry**), or escalate to human-in-the-loop |
+
+### 4. Multi-tenant fair scheduling & poison-run protection
+
+Agent runs are bursty and long-lived. Without isolation, one enterprise tenant firing 500 parallel agent loops starves every interactive user:
+- **Per-tenant concurrency caps & token budgets** (hard dollar/step cap stops runaway infinite loops!).
+- **Weighted fair queue / Deficit Round-Robin** across tenants (see Lab 11: cuts interactive wait from **21.0 → 4.5 ticks!**).
+- **Exponential backoff + full jitter** on transient tool/LLM 429s.
+- **Dead-letter queue (DLQ):** after `max_attempts`, park poison runs for inspection instead of infinite crash-loops.
+
+---
+
+## Interactive explorer: crash replay & split-brain fencing
+
+Step through all 4 fault scenarios using **▶ Play**:
+1. **`Worker crash`**: watch W2 acquire `tok=2`, replay steps 1–2 with **0 duplicate tool execs**, and finish step 3!
+2. **`Split-brain (NO fence)`**: watch W1 wake from GC pause and **corrupt state (`toolExecs = 4`)**!
+3. **`Split-brain (FENCED)`**: watch storage reject W1's stale `tok=1 < 2` — **`state integrity = EXACT`!**
+
+<AgentRuntimeStepper />
+
+---
+
+## How real systems build durable agent runtimes
+
+<Callout kind="real" title="Temporal, Restate, LangGraph, custom Go queues">
+
+- **Temporal / Cadence:** Battle-tested durable execution engine separating deterministic *workflow replay* from side-effecting *activities* with built-in heartbeats, timeouts, retry policies, and task queues.
+- **Custom Go runtimes:** Popular when teams want tight control over SSE streaming to browsers, prompt-cache-friendly context assembly (Chapter 05), custom sandboxes (Firecracker/gVisor/containers), and token cost metering per tenant.
+- **Key LLM synergy:** Keep the event log **append-only** so re-sent prompts preserve identical leading token prefixes — slashing costs via **prompt caching** (Chapter 05)!
+
+</Callout>
+
+---
+
+## Failure modes & production gotchas
+
+<Callout kind="break" title="Bugs that cost real money">
+
+1. **Runaway tool loop draining $10,000 overnight:** Agent hits a flaky tool error, retries in a loop with growing context (`O(n²)` resend cost!). Enforce hard **`max_steps`**, **`max_wall_time`**, and **`max_usd_budget`** per run.
+2. **Duplicate side effects after timeout:** Tool server *succeeded* in sending the email/refund, then the TCP connection dropped before returning `200 OK`. Without idempotency keys or check-before-retry, the retry sends a **second** email/refund.
+3. **Cancellation that doesn't kill child processes:** User hits "Stop", HTTP closes, yet the sandboxed bash tool keeps running for 20 minutes. Propagate `context.Context` cancellation all the way to process-group `SIGKILL`!
+4. **Lost prompt-cache hits on resume:** Rebuilding conversation history with re-ordered timestamps or trimmed old tool outputs breaks prefix caching (and preserved-thinking signatures on modern models!).
+
+</Callout>
+
+---
+
+## Papers & references to read
+
+- **Yao et al. — *ReAct: Synergizing Reasoning and Acting in Language Models* (arXiv 2210.03629):** Classic thought-action-observation agent loop.
+- **Gray & Cheriton — *Leases: An Efficient Fault-Tolerant Mechanism for Distributed File Cache Consistency* (SOSP 1989):** Original paper introducing time-bounded leases.
+- **Martin Kleppmann — *"How to do distributed locking"* (blog):** Mandatory reading on GC pauses, clock skew, and monotonic fencing tokens.
+- **Temporal documentation:** Durable execution, activity retries, heartbeats, and deterministic replay rules.
+
+---
+
+## Lab walkthrough: real measured output
+
+Run `make lab CH=11`:
+
+<Measured source="make lab CH=11 (pkg/agent: crash/resume, split-brain fencing, noisy neighbor)">
+
+| experiment | metric | result |
+|---|---|---|
+| Crash after step 18 / 25 | replayed / fresh calls / duplicates | **18 replayed · 25 calls · 0 duplicates** |
+| Split-brain (100 trials, **NO fencing**) | stale written / blocked | **100 corrupted / 0 blocked** |
+| Split-brain (100 trials, **FENCING**) | stale written / blocked | **0 corrupted / 100 blocked** |
+| Queue: **FIFO** (40 noisy + 10 interactive) | interactive avg / max wait | **21.0 / 23** ticks |
+| Queue: **fair-rr** | interactive avg / max wait | **4.5 / 9** ticks (**4.7× faster!**) |
+
+</Measured>
+
+<CodeExcerpt code={agentSrc} path="pkg/agent/agent.go" from="func (s *LeaseStore) Acquire(" title="Monotonic fencing tokens issued on every lease acquisition" />
+
+---
+
+## Build it yourself
+
+Open <Source path="labs/11-agent-runtime/exercise/exercise.go" /> and implement `LeaseStore` (`Acquire`, `Renew`, `Release`, `ValidateFence`) and `IdempotentExec`. The randomized oracle executes 500 lease/fence/release ops asserting monotonic tokens and zero accepted stale writes:
+
+```bash
+make exercise CH=11
+make solution CH=11
+```
+
+---
+
+## Interview questions & model answers
+
+<details>
+<summary>Q1. Explain how to resume a 40-minute agent run if the worker dies at minute 31.</summary>
+
+Model the run as a **durable event-sourced state machine**: every LLM response, tool intent, and tool result is appended immutably to durable storage before acting on it. Workers hold time-bounded **leases** with heartbeats and **monotonic fencing tokens**. On worker death, the lease expires, a healthy worker acquires a higher fencing token, replays the event log to reconstruct state, skips completed steps (0 re-executed side effects!), and continues at the next unfinished step.
+
+</details>
+
+<details>
+<summary>Q2. Why aren't TTL leases (like Redis `SET NX EX`) sufficient to prevent split-brain corruption?</summary>
+
+Because a live worker can stall (GC pause, VM live migration, network hiccup) past its TTL expiry and then wake up believing it still owns the lease, while a second worker has already taken over. **Fencing tokens** (monotonically increasing integers checked atomically by the **storage layer** on every write: `token >= high_water`) guarantee stale writes are rejected deterministically.
+
+</details>
+
+<details>
+<summary>Q3. How do you guarantee "exactly-once effects" for external tool calls?</summary>
+
+You cannot get true network-level exactly-once across arbitrary third-party APIs; you achieve **effectively-once** by classifying tools: (1) **Read-only**: safe retry. (2) **Idempotent writes**: pass deterministic key `runID:step:callIdx` so the target deduplicates. (3) **Non-idempotent writes**: write a durable `tool_intent` *before* calling, then **check-before-retry** against the target API (or pause for human approval) if a timeout leaves status ambiguous.
+
+</details>
+
+<details>
+<summary>Q4. How do you stop a single noisy tenant from starving interactive agent runs?</summary>
+
+Combine: (1) per-tenant max concurrent runs & token-bucket rate limits, (2) **weighted fair queueing / deficit round-robin** pulling across tenant queues (never one global FIFO!), (3) separate pools for interactive vs async batch agents, and (4) hard step/cost caps so runaway loops terminate automatically.
+
+</details>
+
+<details>
+<summary>Q5. What belongs in the tool sandbox contract?</summary>
+
+Isolated execution environment (container/gVisor/microVM), strict **wall-clock timeout**, **output byte cap** (preventing a `cat 10GB.log` from blowing up context!), filesystem/network allow-lists, least-privilege scoped credentials, `context.Context` cancellation wired to process-group kill, and full audit logging.
+
+</details>
+
+<details>
+<summary>Q6. Why is append-only history doubly important for agent runtimes?</summary>
+
+(1) **Correctness & replayability:** deterministic recovery from durable logs, preserved reasoning/thinking-block signature validity on modern models. (2) **Cost & TTFT:** keeping the leading prefix byte-for-byte identical maximizes **prefix cache hits** (Chapter 05) across 20–50 tool turns — turning $O(n^2)$ billed input tokens into largely cheap cached reads!
+
+</details>
+
+<details>
+<summary>Q7. What happens when a third-party LLM provider suffers a 10-minute outage mid-run?</summary>
+
+Circuit breaker opens → worker checkpoints state, releases its lease (or parks the run in a delayed retry queue with backoff + jitter), optionally routes to a configured fallback model if the policy permits, and notifies the user stream transparently (`model_degraded / paused`). Because state is durable, the run resumes automatically when the provider recovers.
+
+</details>
+
+<details>
+<summary>Q8. What is a poison run and how do you handle it?</summary>
+
+A run that deterministically crashes workers (e.g., OOMs on malformed tool output or triggers an unhandled parser panic) every time it is re-leased. Track `attempt_count` on every lease; after `max_attempts` (e.g., 3–5), move the run to a **dead-letter queue (DLQ)**, alert on-call, and keep healthy tenants flowing.
+
+</details>

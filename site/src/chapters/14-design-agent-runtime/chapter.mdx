@@ -1,0 +1,157 @@
+# Design: Durable Multi-Tenant Agent Runtime
+
+<Prereq>
+
+Interview prompt: *"Design a platform that executes 100,000 concurrent multi-step AI agent runs lasting from 30 seconds to 4 hours, calling external APIs, sandboxes, and LLMs, with human-in-the-loop approvals, strict cost caps, and crash recovery."*
+
+</Prereq>
+
+## 1. Requirements & invariants
+
+- **Scale:** 100,000 concurrent active runs (most are **waiting** on LLM calls, tools, or human approvals — only a few thousand actively executing CPU ticks at any instant!).
+- **Run length:** 30 s to 4 hours; up to 200 steps (model calls + tool calls + pauses).
+- **Correctness invariants:**
+  1. **Durable across crashes:** Worker death loses at most the single in-flight step — never the whole run.
+  2. **No split-brain corruption:** At most one active lease writer can commit state (**fencing tokens**).
+  3. **Effectively-once tools:** Retries never blindly duplicate side effects (`charge_card`, `create_pr`, `send_email`).
+  4. **Strict safety & cost bounds:** Every run enforces hard `max_steps`, `max_wall_time`, and `max_usd_budget`.
+  5. **Prompt-cache preservation:** Strictly append-only context history maximizes cache hit rates across 50+ turns.
+
+---
+
+## 2. Core architecture
+
+```text
+User / API ──POST /runs──▶ Control Plane (Go) ──append run_started──▶ Event Store (Postgres / Sharded Log)
+    ▲                                                                          │
+    │ SSE live events                                              enqueue ready task
+    │ (PubSub / Redis / NATS)                                                  ▼
+    │                                                           Fair Multi-Tenant Work Queue
+    │                                                           (DRR + Per-Tenant Caps + DLQ)
+    │                                                                          │
+    └──── streaming tokens / tool progress ◀──── Worker Fleet (Go) ◀───────────┘
+                                                  │   │   │
+                                   ┌──────────────┘   │   └──────────────┐
+                                   ▼                  ▼                  ▼
+                            LLM Serving Fleet   Tool Sandbox      Approval Pause
+                            (prefix-cached!)    (Firecracker /    (release lease!
+                                                 gVisor / caps)    wake on webhook)
+```
+
+---
+
+## 3. Crucial design insight: decouple *waiting* from *worker threads*
+
+A 4-hour agent run spends **95%+ of its wall time** waiting (for an LLM stream, a CI build tool, or a human clicking "Approve").
+- **Wrong design:** Pin one goroutine/container per run for 4 hours → 100,000 idle containers wasting massive RAM/money!
+- **Right design:** Make runs **event-sourced state machines**. While paused waiting for a human approval or long async webhook, the worker **persists the state, releases the lease, and frees its slot immediately**. When the webhook arrives, a tiny `approval_received` event re-enqueues the `run_id` onto the fair queue!
+
+## 4. Storage schema (minimal, rock-solid)
+
+```sql
+-- Append-only durable history (fencing check enforced atomically!)
+CREATE TABLE run_events (
+  run_id           TEXT NOT NULL,
+  seq              BIGINT NOT NULL,
+  fence_token      BIGINT NOT NULL,
+  event_type       TEXT NOT NULL,   -- run_started | model_call | tool_intent | tool_result | paused | completed
+  idempotency_key  TEXT,
+  payload_ref      TEXT,            -- inline JSON if <16KB, else S3/blob pointer
+  tokens_in        INT DEFAULT 0,
+  tokens_cached    INT DEFAULT 0,
+  tokens_out       INT DEFAULT 0,
+  created_at       TIMESTAMPTZ NOT NULL,
+  PRIMARY KEY (run_id, seq)
+);
+
+-- Lease & budget control row (single source of truth for fencing!)
+CREATE TABLE runs (
+  run_id           TEXT PRIMARY KEY,
+  tenant_id        TEXT NOT NULL,
+  status           TEXT NOT NULL,   -- queued | running | waiting_human | completed | failed | dlq
+  lease_owner      TEXT,
+  lease_expires_at TIMESTAMPTZ,
+  fence_token      BIGINT NOT NULL DEFAULT 0,
+  attempts         INT NOT NULL DEFAULT 0,
+  spent_usd_micros BIGINT NOT NULL DEFAULT 0,
+  max_usd_micros   BIGINT NOT NULL
+);
+```
+
+Every state mutation runs inside a single transaction checking:
+`WHERE run_id = $1 AND fence_token = $2 AND status = 'running'`!
+If a GC-paused zombie worker wakes up with `fence_token = 1` after worker-2 bumped `fence_token = 2`, the `UPDATE` affects **0 rows** and is aborted cleanly!
+
+---
+
+## 5. Back-of-the-envelope capacity math
+
+Assume **100,000 concurrent runs**, average run = **30 minutes**, **25 LLM calls** and **40 tool calls** per run:
+- **Run start rate:** $100{,}000 / 1{,}800\;\text{s} \approx \mathbf{56\;\text{runs/s}}$.
+- **LLM call rate:** $56 \times 25 \approx \mathbf{1{,}400\;\text{LLM req/s}}$ (average across fleet — huge prompt caching opportunity!).
+- **Tool call rate:** $56 \times 40 \approx \mathbf{2{,}240\;\text{tool calls/s}}$.
+- **Event writes:** ~2 events per tool + 1 per LLM ≈ **~5,900 writes/s** (~3 KB avg payload → **~18 MB/s** write throughput; easily handled by sharded Postgres or a replicated log store + S3 for large tool outputs!).
+- **Active workers:** If each step executes for ~200 ms CPU/IO wait (excluding parked human pauses), concurrency needed is ~`1,400 * 3s (LLM wait)` ≈ **4,200 lightweight goroutines** (NOT 100,000 containers — only ~10–20 Go worker pods!).
+
+---
+
+## 6. Context management & cost control
+
+- **Append-only prefix layout:** System instructions + tool schemas + repo summary stay byte-identical at the start of every turn (hits **70–90% prompt cache** across 25 turns!).
+- **Compaction (only at explicit breakpoints):** When history approaches the model's context ceiling (e.g., 80% of 128k), emit a `context_compacted` event containing a deterministic summary — keeping the event log immutable while starting a fresh cached prompt prefix.
+- **Output truncation:** Cap every tool output (e.g., max 16–32 KiB inline; write full log to S3 and return head/tail + search pointer) so a rogue `grep` never explodes context or cost.
+- **Hard budget circuit breaker:** Check `spent_usd_micros + estimated_next_call <= max_usd_micros` *before* every LLM request.
+
+---
+
+## 7. Security & sandbox contract
+
+- **Zero trust for tool execution:** Run code/bash tools in ephemeral **Firecracker microVMs / gVisor** with CPU/RAM/disk quotas, no ambient cloud credentials, explicit egress allow-lists, and hard wall-clock timeouts.
+- **Human-in-the-loop gate:** High-risk tools (`DROP TABLE`, `deploy_prod`, `wire_transfer`) emit `approval_requested`, transition run to `waiting_human`, release the lease, and wait for a signed webhook from an authorized human.
+- **Cancellation propagation:** `DELETE /runs/:id` sets `status = 'cancelled'`, broadcasts cancellation over pub/sub to the lease owner, cancels `context.Context` → kills in-flight HTTP LLM stream AND sends `SIGKILL` to the sandbox process group.
+
+---
+
+## Follow-up deep-dive Q&As
+
+<details>
+<summary>Q1. How do you stream real-time tokens to a browser if a worker crashes and worker-2 takes over mid-run?</summary>
+
+Publish every token delta and tool status event onto an append-only per-run stream (e.g., Redis Streams / NATS JetStream / DB-backed cursor) keyed by `(run_id, seq)`. The API gateway holds the user's SSE connection and supports `Last-Event-ID` reconnection. When worker-2 resumes, it simply keeps publishing higher sequence numbers to the same stream!
+
+</details>
+
+<details>
+<summary>Q2. Write-ahead intent: walk through what happens if a worker crashes right after calling `POST /stripe/refund` and before writing `tool_result`.</summary>
+
+Because the worker wrote `tool_intent{idempotency_key="run42:s7:t0"}` **before** calling Stripe: on replay, worker-2 sees an open `tool_intent` with **no** matching `tool_result`. For Stripe (idempotent), worker-2 safely retries with the exact same `Idempotency-Key` and receives the cached receipt. For a *non-idempotent* legacy API, worker-2 runs a `check_status` probe first — or pauses in `needs_reconciliation` for a human operator rather than issuing a double refund.
+
+</details>
+
+<details>
+<summary>Q3. How do you test an agent runtime without burning thousands of dollars on real LLM calls?</summary>
+
+Build a deterministic **fake model server** (`httptest` speaking the exact wire protocol, returning scripted `tool_use` / streaming / 429 / malformed JSON responses) and run randomized **crash + GC-pause + duplicate-delivery** simulation tests under `-race` (just like `labs/11-agent-runtime`!).
+
+</details>
+
+<details>
+<summary>Q4. Why NOT keep full tool outputs (e.g., 5 MB build logs) inside Postgres `run_events`?</summary>
+
+Large blobs bloat WAL replication, backups, vacuuming, and replay memory. Store payloads &gt;16 KiB in object storage (S3/GCS) and store only `(bucket, key, sha256, byte_len, preview)` in `run_events`!
+
+</details>
+
+<details>
+<summary>Q5. How does one tenant avoid starving everyone else when launching 10,000 agent runs at once?</summary>
+
+Three layers: (1) **Per-tenant queue** scheduled by **weighted Deficit Round-Robin (DRR)**, (2) **Per-tenant max concurrent running steps**, and (3) **Per-tenant LLM token-bucket limits** at the serving gateway (plus separate worker pools for interactive vs async background agents).
+
+</details>
+
+<details>
+<summary>Q6. Should you build this on Temporal or roll your own in Go?</summary>
+
+Use **Temporal** if your team wants battle-tested durable timers, signals, retries, and workflow history UI out of the box (and accept its determinism constraints + operational cluster). Roll your own lightweight **Go + Postgres event log + queue** when you need ultra-simple ops, tight coupling to custom LLM streaming/prompt caching, or massive scale with minimal abstraction overhead.
+
+</details>

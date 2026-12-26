@@ -1,0 +1,118 @@
+import { CudaGraphLoRAExplorer } from './widgets/CudaGraphLoRAExplorer'
+
+# SGLang Prereqs 2: CUDA Graphs, Parallelism, Quant, LoRA & Disagg
+
+<Prereq>
+
+Continues from [Prereqs 1](#/chapter/sglang-prereqs-inference). Every mechanism below maps directly to verified files and symbols in `~/dev/sglang` (commit **`30e076faf2`**).
+
+</Prereq>
+
+## 10. CUDA Graphs & why decode uses them
+
+- **Intuition:** Instead of Python asking the GPU driver to launch 260 tiny kernels *one by one* on every decode step, record the entire sequence once into a static macro (**CUDA Graph**) at startup and replay the whole step in **one ~25 µs launch**!
+- **Precise constraints:** Captured graphs require **fixed tensor shapes & static memory addresses**. So SGLang captures buckets of decode batch sizes (`1, 2, 4, 8, ... --cuda-graph-max-bs`), copies new inputs into pre-allocated static buffers, and replays. Variable-length prefills normally run via `EagerRunner` (or dedicated `PrefillCudaGraphRunner`).
+- **Worked example (32 layers × ~8 kernels/layer = 262 kernels/step):**
+  - Eager CPU dispatch @ 15 µs/kernel: $262 \times 15\;\mu\text{s} = \mathbf{3.93\;\text{ms}}$ pure launch tax on a ~10 ms decode step!
+  - CUDA Graph replay: **~0.025 ms** (nearly 100% of launch tax eliminated!).
+- **Where this appears in SGLang:**
+  - `python/sglang/srt/model_executor/runner/base_cuda_graph_runner.py`: `BaseCudaGraphRunner`.
+  - `decode_cuda_graph_runner.py`: `DecodeCudaGraphRunner`.
+  - `prefill_cuda_graph_runner.py`: `PrefillCudaGraphRunner`.
+  - `eager_runner.py` & `cuda_graph_config.py`. Flag: `--cuda-graph-max-bs`.
+
+<CudaGraphLoRAExplorer />
+
+---
+
+## 11. Parallelism (TP / PP / EP / DP-Attention) & NCCL collectives
+
+- **Intuition:**
+  - **TP (Tensor Parallel):** split *every layer* across GPUs inside one NVLink host (lowers latency; 2 all-reduces per layer).
+  - **PP (Pipeline Parallel):** split *layers into stages* across nodes (cheap links; adds bubbles).
+  - **EP (Expert Parallel):** shard MoE experts across GPUs using **All-to-All** dispatch+combine.
+  - **DP-Attention (`--attn-dp-size`):** run independent attention batches/KV caches on each rank while sharing/sharding MoE experts (multiplies KV capacity!).
+- **Collective definitions:**
+  - **All-Reduce:** sum partial tensors across $N$ GPUs so every GPU gets the full sum. Ring cost: $\frac{2(N-1)}{N}\frac{M}{\text{BW}} + t_{\text{lat}}$.
+  - **All-Gather:** concatenate slices from all $N$ GPUs onto every GPU.
+  - **All-to-All:** personalized scatter/gather (each token sent to the GPU owning its chosen MoE expert).
+- **Worked example (70B FP16, TP=8, $B=64$, $d=8192$):** 160 ring all-reduces transfer $1.84\;\text{MB}$ each → **~1.45 ms on NVLink** vs **~11.58 ms on PCIe Gen4**! PP bubble with $p=4, m=16$: $(4-1)/(16+4-1) = \mathbf{15.8\%}$.
+- **Where this appears in SGLang:**
+  - `python/sglang/srt/distributed/communication_op.py` (164 L): `tensor_model_parallel_all_reduce`, `tensor_model_parallel_all_gather`.
+  - `distributed/parallel_state.py`, `managers/scheduler_pp_mixin.py`, `eplb/eplb_manager.py`.
+  - Flags: `--tp-size`, `--pp-size`, `--ep-size`, `--attn-dp-size` (replaces deprecated `--enable-dp-attention`), `--enable-eplb`.
+
+---
+
+## 12. Quantization (FP8 / INT4 / AWQ / GPTQ)
+
+- **Intuition:** Shrink numbers from 16 bits → 8 or 4 bits so huge models fit on fewer GPUs AND stream fewer bytes during memory-bound decode.
+- **Key formats:**
+  - **W4A16 (AWQ / GPTQ):** 4-bit weights + FP16 activations. Cuts weight HBM reads **4×** (huge decode win); dequantizes in registers for prefill (little compute win). **AWQ** protects ~1% salient channels identified by activation magnitude; **GPTQ** uses second-order Hessian error minimization.
+  - **FP8 (W8A8 / KV FP8):** halves memory AND unlocks native FP8 Tensor Cores on Hopper+ GPUs (wins BOTH prefill and decode!).
+- **Worked example:** Llama-70B FP16 = **140 GB** (OOMs 80 GB!). FP8 = **70 GB** (fits, ~12k KV tok). W4A16 + FP8 KV = **35 GB weights → ~225k KV tok** on 1 H100!
+- **Where this appears in SGLang:**
+  - `python/sglang/srt/layers/quantization/`: `fp8.py`, `awq/`, `gptq/`, `fp4_utils.py`, `blockwise_int8.py`, `gguf.py`.
+  - Flags: `--quantization`, `--kv-cache-dtype`.
+
+---
+
+## 13. Speculative decoding
+
+- **Intuition:** Spend idle decode compute to verify $k$ cheap draft guesses in **one** target forward pass — exact rejection sampling keeps output quality 100% identical!
+- **Formula:** $\mathbb{E}[\text{tok/pass}] = \frac{1 - \alpha^{k+1}}{1 - \alpha}$, $\text{Speedup} = \frac{\mathbb{E}[\text{tok/pass}]}{kc + 1}$.
+- **Worked example ($\alpha=0.8, k=4, c=0.05$):** yields **3.36 tok/pass** → **2.80× speedup** at low batch ($B=1..16$), dropping to **1.44×** at $B=64$ and **0.76×** (slowdown!) at $B=256$.
+- **Where this appears in SGLang:**
+  - `python/sglang/srt/speculative/base_spec_worker.py` (438 L): `BaseSpecWorker`, `EagleDraftWorkerBase`.
+  - Variants: `eagle_info.py`, `dflash_worker_v2.py`, `cpp_ngram/`.
+  - Flags: `--speculative-algorithm`, `--speculative-num-steps`, `--speculative-use-rejection-sampling`.
+
+---
+
+## 14. Constrained decoding / structured output
+
+- **Intuition:** Guarantee valid JSON Schema or regex output *by construction*: maintain a tiny state machine per request and mask out illegal token IDs (`logit = -inf`) right before softmax!
+- **Worked example (128k vocab bitmask):** 1 bit per token ID → $131{,}072 / 8 = \mathbf{16\;\text{KiB per active request}}$ — practically free next to 1 GiB of KV cache!
+- **Why async compilation matters:** Compiling a complex JSON schema CFG takes milliseconds on CPU, so `GrammarManager` compiles asynchronously without stalling the GPU Scheduler.
+- **Where this appears in SGLang:**
+  - `python/sglang/srt/constrained/grammar_manager.py` (343 L): `GrammarManager`.
+  - `base_grammar_backend.py` (512 L): `BaseGrammarBackend`, `BaseGrammarObject`, `GrammarMask`.
+  - Backends: `xgrammar_backend.py`, `llguidance_backend.py`, `outlines_backend.py`.
+  - Flag: `--grammar-backend` (defined in `arg_groups/fields/exec_.py`).
+
+---
+
+## 15. LoRA serving
+
+- **Intuition:** Instead of loading 16 separate 16 GB fine-tuned models (256 GB!), pin **one** base weight matrix $W$ and store tiny low-rank deltas $W' = W + \frac{\alpha}{r} B A$ per customer/task!
+- **Worked example (Llama-8B, rank $r=16$, 4 linear modules Q/K/V/O, 32 layers, FP16):**
+  - Each adapter: $2 (A+B) \times 16 \times 4096 \times 4 \times 32 \times 2\;\text{B} = \mathbf{32.0\;\text{MiB}}$!
+  - **16 adapters** take only **0.50 GiB** extra — 500× smaller than 16 full copies! (Play with the **Multi-LoRA Sizing** tab above.)
+- **Where this appears in SGLang:**
+  - `python/sglang/srt/lora/`: `lora_manager.py`, `lora_registry.py`, `eviction_policy.py`, `lora_overlap_loader.py`, `mem_pool.py`.
+  - Flags: `--enable-lora`, `--lora-paths`, `--max-loaded-loras`, `--enable-lora-overlap-loading`.
+
+---
+
+## 16. Prefill-Decode (P/D) disaggregation
+
+- **Intuition:** Prefill wants compute (TTFT); decode wants HBM bandwidth (ITL). Put them in separate GPU pools and stream the prompt's KV cache from P → D over RDMA/InfiniBand so long prompts never stall streaming users.
+- **Worked example (Llama-8B FP16, 4k prompt):** KV = **500 MiB** → **168 ms** over 25 Gbps TCP (too slow!) vs **21 ms** over 200 Gbps RDMA (viable!).
+- **Where this appears in SGLang:**
+  - `python/sglang/srt/disaggregation/prefill.py` (2,168 L): `PrefillBootstrapQueue`, `SchedulerDisaggregationPrefillMixin`.
+  - `decode.py` (4,597 L): `DecodeReqToTokenPool`, `alloc_for_decode_prealloc`.
+  - Transfer backends: `mooncake/`, `nixl/`, `mori/`, `ascend/`, `fake/`.
+  - Flags: `--disaggregation-mode`, `--disaggregation-transfer-backend`, `--disaggregation-bootstrap-port`, `--disaggregation-decode-enable-radix-cache`.
+
+---
+
+## 17. The fleet router (`sgl-router` in Rust)
+
+- **Intuition:** Standard L7 load balancers treat every request as equal cost and ignore warm KV prefix caches. `sgl-router` is a stateless Rust gateway that picks engines using **length buckets + live load vectors + prefix/session affinity**.
+- **Key rule (`--chat-routing reorg`):** `cache_aware` balanced mode switches from prefix owner **A** to load-aware `power_of_two` candidate **B** only when `load(A) > load_factor × load(B)` **AND** `load(A) - load(B) > load_gap` (defaults: factor 2, gap 1024 tokens or 4 requests).
+- **Where this appears in SGLang:**
+  - `sgl-router/ARCHITECTURE.md` (236 L), `sgl-router/README.md` (478 L).
+  - `sgl-router/src/policies_reorg/`: `cache_aware.rs`, `power_of_two.rs`, `session_aware.rs`, `admission.rs`, `affinity.rs`.
+  - Optional gRPC prefix service: `sgl-router/sgl-kv-indexer/src/service.rs`, `proto/kv_indexer.proto`.
+
+Continue to [Prereqs 3 · Python IPC, PyTorch, Triton & Rust](#/chapter/sglang-prereqs-stack) →

@@ -1,0 +1,235 @@
+import parallelSrc from '@repo/pkg/parallel/parallel.go?raw'
+import { QuantParallelExplorer } from './widgets/QuantParallelExplorer'
+
+# Quantization and Parallelism (TP, PP, MoE EP)
+
+<Prereq>
+
+Builds on [Chapter 01](#/chapter/gpu-roofline) (decode reads every weight byte every step) and [Chapter 02](#/chapter/kv-cache) (weights compete directly with KV cache for HBM capacity).
+
+</Prereq>
+
+## The question first
+
+A **Llama-3-70B-like** model takes **140 GB** in FP16. Your GPUs only have **80 GB of HBM each**.
+
+<Predict
+  id="ch08-70b"
+  question="Which combination fits 70B on a SINGLE 80 GB GPU while leaving >100,000 tokens of KV cache capacity — and what does it do to batch-1 decode speed?"
+  options={[
+    'FP16 on 1 GPU (impossible — 140 GB > 80 GB)',
+    'FP8 on 1 GPU (70 GB weights → ~12k KV tok)',
+    'W4A16 (4-bit weights, 35 GB) + FP8 KV → ~225k KV tok & ~2× faster decode!',
+    'Pipeline parallelism on 1 GPU',
+  ]}
+>
+
+**W4A16 (35 GB weights) + FP8 KV cache** leaves **37+ GB** for KV cache (**~225,830 KV tokens** on 1 H100!) AND cuts decode weight-read bytes by **4×** (nearly doubling batch-1 speed even vs FP8, and fitting on a single GPU without ANY inter-GPU communication!).
+
+If you want full FP16/FP8 precision or lower latency on large models, you must **shard the model across multiple GPUs** using **Tensor Parallelism (TP)**, **Pipeline Parallelism (PP)**, or (for MoE models) **Expert Parallelism (EP)**.
+
+</Predict>
+
+## Backend intuition: compression vs sharding
+
+Every distributed systems engineer already knows the two answers when a dataset outgrows one machine's RAM:
+1. **Compression (Quantization):** shrink the representation from 16 bits → 8 bits → 4 bits so it fits on 1 machine AND reads faster off disk/RAM. Trade-off: lossy approximation.
+2. **Sharding (Parallelism):**
+   - **Tensor Parallelism (TP)** = horizontal intra-layer sharding (scatter-gather on *every single layer*). Needs ultra-fast NVLink inside one host.
+   - **Pipeline Parallelism (PP)** = vertical stage sharding (send activations once every $L/p$ layers). Works over slower links, pays **pipeline bubbles** and higher latency.
+   - **Expert Parallelism (EP)** = shard-by-key routing for Mixture-of-Experts (MoE) networks via **All-to-All** dispatch + combine.
+
+---
+
+## Full theory: quantization math, outliers, and collective costs
+
+### 1. Quantization fundamentals & why outliers break naive INT8
+
+Symmetric per-tensor INT8 maps a float vector $x$ into $[-127, 127]$ using a single scale $s = \max(|x|) / 127$. Asymmetric group-wise INT4 (`group_size=128`) splits $x$ into 128-element chunks, each with its own `(scale, zero_point)` mapping into $[0, 15]$.
+
+**The outlier problem (`LLM.int8()`, arXiv 2208.07339):** Large transformers develop a tiny handful of **activation channels** whose magnitudes are 20×–100× larger than normal channels! With a single per-tensor scale, one spike of `40.0` stretches the quantization step so wide that normal values (`[-1, 1]`) collapse into just 2–3 integer buckets!
+
+Three landmark fixes:
+- **SmoothQuant (arXiv 2211.10438):** Mathematically exact diagonal rescaling $Y = (X\,\text{diag}(s)^{-1})(\text{diag}(s)\,W)$ with $s_j = \max(|X_j|)^\alpha / \max(|W_j|)^{1-\alpha}$ migrates difficulty from spiky activations $X$ into smooth weights $W$, enabling **W8A8** integer matmuls!
+- **GPTQ (arXiv 2210.17323):** Second-order Hessian-aware weight quantization minimizing layer output reconstruction error column-by-column.
+- **AWQ (arXiv 2306.00978):** Observes that **~1% of salient weight channels** (identified by *activation* magnitude!) matter overwhelmingly; scaling them up before W4 quantization slashes error with zero mixed-precision runtime overhead.
+
+**Why W4A16 helps decode but barely helps prefill:**
+- **Decode** is memory-bound → cutting weight bytes from 16b → 4b cuts HBM reads by **4×** (massive speedup!).
+- **Prefill** is compute-bound → weights still dequantize to FP16 in registers for FP16 tensor cores, so prefill FLOPs don't drop! (To speed up prefill, you need native **FP8 W8A8** or **FP4** tensor cores on H100/Blackwell.)
+
+### 2. Tensor Parallelism (TP) communication math
+
+In Megatron-LM style TP across $N_{\text{tp}}$ GPUs, every transformer layer splits both Attention and MLP across GPUs and performs **2 all-reduces per layer** (total = $2L$ collectives per step).
+
+For a ring all-reduce on activation tensor of size $M = N_{\text{tokens}} \cdot d_{\text{hidden}} \cdot 2$ bytes (FP16):
+
+$$T_{\text{AR}} = \frac{2(N_{\text{tp}} - 1)}{N_{\text{tp}}} \cdot \frac{M}{\text{BW}_{\text{link}}} + t_{\text{lat}}$$
+
+$$T_{\text{comm}} = 2L \cdot T_{\text{AR}}$$
+
+#### Worked example: Llama-70B FP16 ($L=80, d=8192$), TP=8, batch $B=64$
+- Message size: $64 \times 8192 \times 2 = 1.05\;\text{MB}$
+- Ring bytes per AR: $2 \times \frac{7}{8} \times 1.05 = 1.84\;\text{MB}$
+- Total 160 collectives:
+  - **NVLink-class (~450 GB/s eff, 5 µs lat):** `160 × (4.1 µs + 5 µs) =` **1.45 ms** (~10% of step time — great!).
+  - **PCIe Gen4 x16 (~32 GB/s, 15 µs lat):** `160 × (57.4 µs + 15 µs) =` **11.58 ms** (nearly **DOUBLES** step time!).
+
+*(All link speeds are approximate public datasheet classes; verify exact SKU specs.)*
+
+### 3. Pipeline Parallelism (PP) bubble formula
+
+Split $L$ layers into $p$ stages and stream $m$ microbatches through them. Fill + drain idle time equals $(p - 1)$ microbatch slots per stage:
+
+$$\text{Bubble fraction} = \frac{p - 1}{m + p - 1}$$
+
+- **GPipe (arXiv 1811.06965):** Runs all $m$ forward microbatches before backward → peak activations = $O(m)$.
+- **1F1B (PipeDream-Flush):** Interleaves forward & backward in steady state → same bubble fraction, caps peak activations at $O(p)$!
+- For **low-latency online serving**, PP adds end-to-end latency per stage and only pays off when crossing slow inter-node links at high throughput.
+
+### 4. Expert Parallelism (EP) for Mixture-of-Experts (MoE)
+
+MoE models (e.g., Mixtral, DeepSeek-V3 style) hold massive **total parameters** (memory cost!) while activating only top-$k$ experts per token (**active FLOPs**!). EP shards experts across GPUs and uses **All-to-All** dispatch + combine tokens across the network. Imbalanced expert routing creates **straggler GPUs**, solved with load-balancing auxiliary losses and capacity/redundancy strategies.
+
+---
+
+## Interactive explorer: TP all-reduce vs PP bubble schedules
+
+1. In **Tensor Parallel (TP)**, drag **Batch size** from `1` → `128` at `TP=8` and compare the red **All-Reduce Comm** bar on NVLink vs PCIe!
+2. Switch to **Pipeline Parallel (PP)**, set `p=8`, and watch the empty grey **bubble** shrink from **63.6%** at `m=4` down to **17.9%** at `m=32`.
+
+<QuantParallelExplorer />
+
+---
+
+## How real systems run quantized & parallel models
+
+<Callout kind="real" title="vLLM, SGLang & TensorRT-LLM">
+
+- **Recommended modern rule of thumb:** Prefer **TP inside one NVLink node** (up to `TP=8` on 8×H100/A100); only add **PP across nodes** when a single node's HBM cannot hold the model (e.g., 405B/671B FP16). Use **FP8** natively on H100/Hopper+ where supported for both memory and prefill compute wins; use **AWQ/GPTQ W4A16** on bandwidth-limited GPUs (or consumer cards).
+- **W4A16 fused kernels:** Engines use Marlin / ExLlama / GEMV-specialized kernels to unpack INT4 weights directly inside registers before multiplying with FP16 activations — avoiding extra HBM writes.
+- **Data Parallel Attention + EP for MoE:** Large MoE clusters increasingly run DP for attention layers (avoiding replicating KV cache across EP ranks!) and EP strictly for the sparse FFN experts (verify current DeepSeek/SGLang/vLLM recipes).
+
+</Callout>
+
+---
+
+## Failure modes & production gotchas
+
+<Callout kind="break" title="Silent quality loss & comm bottlenecks">
+
+1. **Quantizing without task-specific evals:** A quantized model can score nearly identically on WikiText perplexity while dropping **10–30%** on JSON tool calling, math, or coding (Chapter 10).
+2. **Running TP=8 over PCIe or standard Ethernet:** All-reduces turn the fastest GPUs into expensive network waiters — often **slower** than fewer GPUs with quantization!
+3. **Imbalanced PP stage splits:** Embedding + LM head layers are heavier than ordinary transformer layers; uneven stages create permanent bubbles every iteration.
+4. **MoE hot-expert routing spikes:** One popular topic sends 5× more tokens to GPU #3, stalling the entire All-to-All barrier.
+
+</Callout>
+
+---
+
+## Papers to read
+
+- **GPTQ (arXiv 2210.17323)**, **AWQ (arXiv 2306.00978)**, **SmoothQuant (arXiv 2211.10438)**, **LLM.int8() (arXiv 2208.07339):** Core quantization quartet — memorize the outlier story and W4A16 vs W8A8 distinction.
+- **Megatron-LM (arXiv 1909.08053):** Column-parallel + row-parallel MLP/attention requiring only 2 all-reduces per layer.
+- **GPipe (arXiv 1811.06965):** Pipeline microbatching and the bubble fraction formula.
+- **Pope et al. (arXiv 2211.05102):** Multi-dimensional parallelism trade-offs for serving huge transformers.
+
+---
+
+## Lab walkthrough: real measured output
+
+Run `make lab CH=08`:
+
+<Measured source="make lab CH=08 (pkg/quant + pkg/parallel: Llama-70B on A100/H100)">
+
+| dtype | GPU | wgt (GB) | fits? | KV tok | b=1 tok/s | b=32 tok/s |
+|---|---|---:|:---:|---:|---:|---:|
+| fp16 | A100-80GB | 140.0 | false | 0 | 0.0 | 0.0 |
+| fp8 | A100-80GB | 70.0 | true | 12,207 | 23.0 | 685.2 |
+| fp8 | H100-SXM | 70.0 | true | 12,207 | 37.5 | 1,118.0 |
+| w4a16 | A100-80GB | 35.0 | true | 112,915 | 45.1 | 1,095.2 |
+| w4a16 | H100-SXM | 35.0 | true | 112,915 | 73.1 | 1,821.7 |
+| w4kv8 | H100-SXM | 35.0 | true | **225,830** | **73.4** | **2,056.2** |
+
+</Measured>
+
+**Outlier matmul test (`4 cols × 40×`):** Naive W8A8 relative error jumped from **1.25% → 3.81%** (over **3× worse!**), while **SmoothQuant-W8A8** held error flat at **1.26%**.
+
+**TP=8 comm overhead (70B FP16, A100, batch 64):** NVLink **1.45 ms** comm (14.33 ms total) vs PCIe Gen4 **11.58 ms** comm (**24.45 ms** total — 71% slower!).
+
+<CodeExcerpt code={parallelSrc} path="pkg/parallel/parallel.go" from="func TensorParallelStep(" title="TP step time: sharded weights/FLOPs + 2L ring all-reduces" />
+
+---
+
+## Build it yourself
+
+Open <Source path="labs/08-quantization-parallelism/exercise/exercise.go" /> and implement `QuantizeGroupInt4`, `DequantizeGroupInt4`, and `PipelineBubbleFraction`. Run:
+
+```bash
+make exercise CH=08
+make solution CH=08
+```
+
+---
+
+## Interview questions & model answers
+
+<details>
+<summary>Q1. A 70B model is 140 GB in FP16 and you have 80 GB GPUs. Walk through ALL your options.</summary>
+
+1. **Quantize to fit 1 GPU:** FP8 (70 GB — barely leaves room for KV!) or **AWQ/GPTQ W4A16** (35 GB — leaves ~37 GB for KV, huge decode speedup, slight quality loss to validate via evals).
+2. **Tensor Parallelism (TP=2 or TP=4 on NVLink):** Splits weights AND KV cache across GPUs, lowers decode latency roughly proportionally to TP, zero quality loss.
+3. **Pipeline Parallelism (PP=2 or PP=4):** Works even over slower links, preserves throughput under large concurrency, adds latency + bubbles.
+4. **Hybrid (e.g., FP8 + TP=2):** Huge KV headroom, fast prefill + fast decode on H100.
+
+</details>
+
+<details>
+<summary>Q2. Why does W4A16 speed up decode dramatically yet barely speed up prefill?</summary>
+
+Decode is **memory-bandwidth-bound** — halving or quartering weight bytes cuts HBM read time directly (~2×–4×). Prefill is **compute-bound**, and in W4A16 the GPU unpacks 4-bit weights back to FP16 to run FP16 tensor-core matmuls — so compute FLOPs stay identical! (In fact, dequantization overhead can even slow prefill slightly unless kernels are well-fused.)
+
+</details>
+
+<details>
+<summary>Q3. Why do activation outliers break naive INT8 quantization, and how do SmoothQuant and AWQ solve it?</summary>
+
+A handful of transformer channels carry activations 20×–100× larger than average. A single per-tensor scale expands to accommodate the outlier, crushing normal channels into very coarse integer steps. **SmoothQuant** multiplies activations down and weights up by a per-channel factor $s_j$ (exact algebraically!) so both fit comfortably in INT8 (W8A8). **AWQ** identifies the ~1% salient weight channels using activation magnitude and protects them via scaling before W4 quantization.
+
+</details>
+
+<details>
+<summary>Q4. Compare TP vs PP for online low-latency LLM serving.</summary>
+
+- **TP** lowers **per-request latency** (shards each layer across GPUs) and maximizes single-replica memory bandwidth, at the price of **2 all-reduces per layer** (requires NVLink/NVSwitch).
+- **PP** keeps communication tiny (point-to-point activations only at stage boundaries) so it survives slower inter-node links, **does not** reduce latency for a single request, and pays fill/drain bubble waste `(p-1)/(m+p-1)`. Rule of thumb: TP within a node, PP only across nodes.
+
+</details>
+
+<details>
+<summary>Q5. What does a single Megatron-LM TP layer cost in communication?</summary>
+
+2 all-reduces per layer (1 after Attention output projection, 1 after MLP down projection). For ring all-reduce on activation tensor $[N_{\text{tokens}}, d_{\text{hidden}}]$ in FP16: $2 \cdot \frac{\text{TP}-1}{\text{TP}} \cdot (N_{\text{tokens}} \cdot d_{\text{hidden}} \cdot 2)$ bytes per GPU per collective, plus launch latency $t_{\text{lat}}$.
+
+</details>
+
+<details>
+<summary>Q6. Why are MoE models simultaneously memory-heavy and compute-light?</summary>
+
+Total weights include **all** experts (e.g., 8 or 256 experts must live in HBM!), while each token routes only to **top-$k$** experts (e.g., 2 or 8). Therefore memory/capacity scales with **total parameters**, whereas FLOPs per token scales with **active parameters**. Expert Parallelism (EP) shards experts across GPUs using All-to-All communication.
+
+</details>
+
+<details>
+<summary>Q7. How does `1F1B` improve on GPipe?</summary>
+
+Both have the same steady-state fill/drain bubble fraction $(p-1)/(m+p-1)$. However, GPipe queues all $m$ microbatches' forward activations before starting backward, using $O(m)$ activation memory. 1F1B alternates 1 forward and 1 backward step after warmup, capping peak in-flight activations to $O(p)$ regardless of $m$.
+
+</details>
+
+<details>
+<summary>Q8. Why isn't `TP=8` always better than `2 × TP=4` replicas for serving a 70B FP8 model?</summary>
+
+Two reasons: (1) **All-reduce overhead:** `TP=8` runs collectives across 8 GPUs on every layer (worse launch/sync overhead + 2× fewer independent schedulers), and (2) **Fault domain:** 1 GPU crash takes down all 8 GPUs instead of 4. If `TP=4` already meets your TTFT/ITL SLOs with comfortable KV capacity, running two independent `TP=4` replicas typically delivers higher **goodput and availability**.
+
+</details>

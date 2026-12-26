@@ -1,0 +1,174 @@
+# SGLang: Contribution Playbook (Backend Engineer Track)
+
+<Prereq>
+
+Every setup command, CI rule, PR-title format, code-style rule, and file path below was verified directly from `~/dev/sglang/README.md`, `docs/docs/developer_guide/contribution_guide.mdx`, `docs/docs/hardware-platforms/cpu_server.mdx`, and `test/registered/unit/README.md` (commit **`30e076faf2`**). **Nothing in `~/dev/sglang` was modified or executed with a GPU** — GPU E2E tests and `cargo test` are marked unverified locally.
+
+</Prereq>
+
+## The good news for a Go/Java distributed-systems engineer
+
+You do **not** need to write CUDA kernels or own an H100 to land high-impact upstream PRs in SGLang. Large parts of the repo — including its **entire Rust fleet router (`sgl-router/`)**, **external gRPC KV indexer (`sgl-kv-indexer/`)**, **scheduler policies**, **radix cache logic**, **observability/Prometheus**, **arg validation**, and **HTTP/OpenAI API layer** — are **pure distributed-systems engineering** testable on CPU!
+
+---
+
+## 1. Local dev setup (CPU-only & Docker)
+
+From `README.md` and `docs/docs/developer_guide/contribution_guide.mdx`:
+
+```bash
+# 1. Fork https://github.com/sgl-project/sglang on GitHub, then clone YOUR fork
+git clone https://github.com/<your_user_name>/sglang.git
+cd sglang
+git checkout -b fix/my-first-pr   # never commit directly to main
+
+# 2. Editable Python install (inside activated venv)
+uv pip install --prerelease=allow -e "python"
+# (or: pip install -e "python")
+
+# 3. Install & run pre-commit (required before every PR!)
+pip3 install pre-commit
+pre-commit install
+pre-commit run --all-files
+```
+
+- **Docker dev image** (if using a dev container): `lmsysorg/sglang:dev` (or CPU image `lmsysorg/sglang:v0.5.13-xeon` / `docker/xeon.Dockerfile` from `docs/docs/hardware-platforms/cpu_server.mdx`).
+- **CPU-only source build** (from `cpu_server.mdx`): uses `python/pyproject_cpu.toml` + `torch` CPU wheel index + `export SGLANG_USE_CPU_ENGINE=1`.
+- **Docs link check** (same Mintlify version used by CI):
+  ```bash
+  npm install -g mint@4.2.559
+  cd docs && mint broken-links --check-anchors --check-redirects
+  ```
+
+---
+
+## 2. Running tests & benchmarks on a CPU-only / small machine
+
+### A. Python CPU-only unit tests (NO server, NO weights, NO GPU!)
+
+Verified from `test/registered/unit/README.md` (mirrors `python/sglang/srt/`):
+
+```bash
+# Closest to how CI runs a single registered test file
+python3 test/registered/unit/mem_cache/test_radix_cache_unit.py
+
+# Run a whole module directory with pytest
+pytest test/registered/unit/mem_cache/ -v
+pytest test/registered/unit/managers/ -v
+pytest test/registered/unit/observability/ -v
+
+# Run the registered CPU CI suite
+python3 test/run_suite.py --hw cpu --suite base-a-test-cpu
+
+# Coverage + incremental PR diff check (CI expects >= 60% on changed lines!)
+pytest test/registered/unit/ --cov --cov-config=.coveragerc --cov-report=xml
+diff-cover coverage.xml --compare-branch=origin/main --fail-under=60
+```
+
+**Three repo conventions every CPU unit test must follow:**
+1. Register at the top of the file: `register_cpu_ci(est_time=5, suite="base-a-test-cpu")` from `sglang.test.ci.ci_register`.
+2. Subclass `CustomTestCase` (from `sglang.test.test_utils`), NOT raw `unittest.TestCase`, and include `if __name__ == "__main__": unittest.main()`.
+3. **Stub GPU-only imports** when testing `scheduler.py` or `io_struct.py` by calling **`maybe_stub_sgl_kernel()`** *before* importing them! (It installs a clean `sys.meta_path` finder on CPU and is a no-op on GPU; never mutate `sys.modules` globally at module level.)
+
+### B. Rust router & KV indexer (100% CPU, great fit for Go/Systems devs)
+
+```bash
+cd sgl-router
+cargo build --release        # verified in sgl-router/README.md
+cargo test                   # unit/contract tests (not executed locally here — verify toolchain)
+cargo bench                  # benches/policy_select.rs, benches/tree_lookup.rs
+
+cd sgl-kv-indexer
+cargo test                   # tests/grpc_contract.rs, tests/memory_integration.rs
+```
+
+### C. Benchmarks & accuracy evals (GPU required for real numbers)
+
+- Serving benchmarks live under `python/sglang/benchmark/` (`serving.py`, `goodput.py`, `steady_state_serving.py`, `offline_throughput.py`) and top-level `benchmark/`.
+- Accuracy sanity check (from `contribution_guide.mdx`): `sgl-eval run gsm8k --base-url http://127.0.0.1:30000/v1 --num-examples 200`.
+- **Honesty note:** *Real throughput/TTFT benchmarks and E2E accuracy evals require launching an inference server (GPU or AMX Xeon CPU) — not run in this laptop session.*
+
+---
+
+## 3. Which areas need CUDA/Triton vs which do NOT
+
+| Area / path | Needs CUDA / Triton? | Why / Best for |
+|---|:---:|---|
+| `sgl-router/src/` (Rust) | **No** | Load balancing, buckets, admission, circuit breaker, K8s discovery, metrics |
+| `sgl-router/sgl-kv-indexer/` (Rust) | **No** | gRPC KV prefix index (`kv_indexer.proto`), shutdown, admission |
+| `srt/observability/` (Python) | **No** | Prometheus collectors, stage timers, request redaction, MFU stats |
+| `srt/arg_groups/` + `server_args.py` | **No** | CLI flag parsing, validation hooks, documentation coverage |
+| `srt/entrypoints/` (Python) | **No** | FastAPI, OpenAI/Anthropic wire adapters, SSE streaming, headers |
+| `srt/managers/schedule_policy.py` & `scheduler_components/` | **No** | Priority, aging, dynamic chunk sizing, invariant checker, output sender |
+| `srt/mem_cache/radix_cache.py` & `allocator/` | **No (logic)** | Prefix trees, eviction policies, slot accounting, unified-memory logical state |
+| `srt/disaggregation/` (bootstrap / control plane) | **No (ctrl)** / Yes (RDMA) | Handshake, queue state, metrics, retry/timeout logic |
+| `srt/constrained/` & `srt/sampling/` | **No (mostly)** | SamplingParam validation, grammar manager, stop regex |
+| `srt/model_executor/` | **Partial** | `ForwardBatch` CPU prep is testable; CUDA Graph capture needs GPU |
+| `srt/speculative/` | **Mixed** | Draft scheduling & adaptive rules vs target-verify kernels |
+| `srt/eplb/` & `srt/lora/` | **Mixed** | Placement/eviction algorithms vs Marlin/Triton runners |
+| `srt/layers/attention/`, `layers/quantization/`, `hardware_backend/` | **Yes (CUDA/Triton)** | GPU kernels, FlashInfer/FlashMLA, FP8/FP4/AWQ/GPTQ |
+| `srt/models/` | **Partial (GPU to test)** | New model bring-up, tensor shapes, forward wiring |
+
+---
+
+## 4. The 4-stage contribution ladder
+
+1. **Stage 1 · Docs, undocumented flags & missing CPU tests (Week 1 PR):**
+   Zero risk, teaches you the repo layout and CI etiquette fast. Check `docs/docs/advanced_features/server_arguments_undocumented.txt` (**89 lines** — live flags checked by `test/registered/unit/server_args/test_server_args_docs_coverage.py`; *"It may only shrink: when you add a row for a flag, delete it here."*).
+2. **Stage 2 · Metrics, logging, redaction & observability (PRs #2–#3):**
+   Add missing gauges/histograms, fix secret redaction edge cases, improve `SchedulerStageMetricsRecorder` or `sgl-router/monitoring/grafana-dashboard.json`.
+3. **Stage 3 · Scheduling, prefix-cache eviction & Rust router policies (PRs #4–#6):**
+   Add/tune aging or admission heuristics in `schedule_policy.py`, eviction policies in `mem_cache/evict_policy.py`, or new `policies_reorg` logic + benchmarks in `sgl-router/`.
+4. **Stage 4 · Disaggregation control plane, `sgl-kv-indexer` & unified memory:**
+   Hard distributed-systems bugs: retraction races, gRPC contract tests, peer bootstrap resilience, DP balance skew, and graceful drain edge cases.
+
+---
+
+## 5. Review etiquette, code style & CI rules (verified verbatim)
+
+### PR title format (CI-checked!)
+```text
+[Type] scope: title
+[Type] [Hardware] scope: title
+```
+- **Allowed types:** `Feat`, `Fix`, `Refactor`, `Perf`, `Doc`, `Test`, `CI`, `Chore`, `Misc`.
+- **Examples:** `[Fix] mem_cache: Fix radix eviction lock leak`, `[Doc] server_args: Document --constrained-json-max-whitespace-cnt`, `[Test] sgl-router: Add cache_aware overflow test`.
+
+### Style rules reviewers enforce
+- Use **`msgspec.Struct`** instead of `dataclasses.dataclass` or `attrs` for new data containers.
+- **Never** use `pickle.loads()`, `pickle.load()`, or `recv_pyobj()` on untrusted/network data — use `msgpack` or JSON.
+- **Minimize device syncs** (`tensor.item()`, `tensor.cpu()`) in hot paths; cache invariant booleans in `__init__`.
+- Keep functions **&lt; ~100 lines** and files **&lt; ~2,000 lines**; prefer composition/plain functions over mixins.
+- Keyword arguments for calls with 2+ args; core data structures at top of file, utilities at bottom.
+- Put the common path (e.g., NVIDIA/existing path) as the first branch of feature/hardware `if/else` blocks.
+
+### How CI works for external contributors
+- **PRs need the `run-ci` label AND an approval comment** on the head commit (e.g., `/tag-run-ci-label`, `/run-cpu-ci`, `/tag-and-rerun-ci`) from someone with write access or `can_tag_run_ci_label` in `.github/CI_PERMISSIONS.json`.
+- **Every push resets commit approval** — ask the Merge Oncall / reviewer once your PR is genuinely ready (not draft!).
+- As PR author, you **are** allowed to comment **`/rerun-failed-ci`** on your own PR.
+- Useful reviewer/maintainer commands to recognize: `/run-cpu-ci`, `/rerun-test --changed`, `/rerun-group <group>`, default **120-minute** cooldown window for low-permission users.
+- Where to find issues & ask questions: GitHub issues (`good first issue` / `help wanted` labels — verify live on GitHub), Slack (`https://slack.sglang.io/`), and `docs/CONTRIBUTING.md`.
+
+---
+
+## 6. Eight concrete first-PR ideas (Go/Java backend track, zero CUDA)
+
+| # | PR idea | Verified files in `~/dev/sglang` | How to test on CPU |
+|---:|---|---|---|
+| 1 | **Shrink `server_arguments_undocumented.txt`:** document 1–3 real flags in `server_arguments.mdx` and delete them from the allowlist | `docs/docs/advanced_features/server_arguments_undocumented.txt`, `server_arguments.mdx` | `python3 test/registered/unit/server_args/test_server_args_docs_coverage.py` |
+| 2 | **Add edge-case tests for `SchedulePolicy` aging / starvation bounds** | `srt/managers/schedule_policy.py`, `test/registered/unit/managers/test_schedule_policy.py` | `python3 test/registered/unit/managers/test_schedule_policy.py` |
+| 3 | **Harden secret redaction in request logs** (API keys, auth headers, bearer tokens) | `srt/observability/request_logger.py`, `test/registered/unit/observability/test_request_logger_redaction.py` | `python3 test/registered/unit/observability/test_request_logger_redaction.py` |
+| 4 | **Add focused `RadixCache` / eviction unit tests** (pinning, partial split, force-miss) | `srt/mem_cache/radix_cache.py`, `test/registered/unit/mem_cache/test_radix_cache_unit.py` | `python3 test/registered/unit/mem_cache/test_radix_cache_unit.py` |
+| 5 | **Expand `sgl-router` `cache_aware` / `admission` tests or benchmarks** (overflow gap edge cases) | `sgl-router/src/policies_reorg/cache_aware.rs`, `sgl-router/benches/policy_select.rs` | `cd sgl-router && cargo test` *(verify Rust toolchain)* |
+| 6 | **Add `sgl-kv-indexer` gRPC contract test cases** (timeouts, partial disconnect, shutdown) | `sgl-router/sgl-kv-indexer/src/service.rs`, `tests/grpc_contract.rs` | `cd sgl-router/sgl-kv-indexer && cargo test` |
+| 7 | **Improve `sgl-router` Grafana dashboard panels** (align with `policies_reorg` / goodput metrics) | `sgl-router/monitoring/grafana-dashboard.json`, `monitoring/README.md` | JSON lint + screenshot in PR description |
+| 8 | **Add CPU unit coverage for `SchedulerStageMetricsRecorder` or `DPBalanceStats`** | `srt/observability/scheduler_stage_metrics.py`, `metrics_collector.py` | `python3 test/registered/unit/observability/test_scheduler_stage_metrics.py` |
+
+<Callout kind="production" title="Tips to get your first PR merged quickly">
+
+1. **Keep PR #1 tiny (10–40 lines)** — reviewers approve clean, focused fixes in hours while 800-line refactors sit untouched.
+2. **Prove it with a single CPU test command** pasted straight into the PR description (plus `pre-commit run --all-files` output).
+3. **Never touch hot GPU forward paths** unless you actually benchmarked them on target hardware.
+4. **Match repo conventions** before opening the PR — a reviewer shouldn't have to ask for `CustomTestCase`, `register_cpu_ci`, or `[Type] scope: title`.
+
+</Callout>

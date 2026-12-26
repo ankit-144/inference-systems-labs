@@ -1,0 +1,215 @@
+import radixSrc from '@repo/pkg/radix/radix.go?raw'
+import { RadixPrefixTree } from './widgets/RadixPrefixTree'
+
+# Prefix Caching and the Radix Tree
+
+<Prereq>
+
+Builds on [Chapter 02](#/chapter/kv-cache) (causal attention means a prefix's KV depends *only* on tokens `0..i`) and [Chapter 04](#/chapter/paged-kv) (physical KV blocks can be ref-counted and shared across requests).
+
+</Prereq>
+
+## The question first
+
+An enterprise RAG/agent service serves **2,000 requests** that share one of **20 system prompts** (each **1,500 tokens** long) followed by a unique 100–300 token user question.
+
+<Predict
+  id="ch05-prefix"
+  question="With a 50,000-token prefix cache (only ~6.4 GiB on Llama-8B FP16), roughly what percentage of ALL prompt tokens are wasted recomputing KV cache you already computed?"
+  options={[
+    '~15% (cache is too small)',
+    '~50%',
+    '~85% (nearly hits the 87.5% theoretical ceiling!)',
+    '100%',
+  ]}
+>
+
+**84.6% hit rate — virtually hitting the 87.5% theoretical ceiling!** (The remaining 12.5% are the unique user questions + the first cold request for each system prompt, which can never hit.)
+
+Because **prefill is compute-bound** (Chapter 01), an 85% prefix hit rate eliminates ~85% of prefill GPU time and slashes TTFT proportionally — **without changing a single token of output!**
+
+</Predict>
+
+## Backend intuition: HTTP CDN / AST prefix sharing for prompts
+
+Every backend engineer knows prefix caching under other names:
+- **Radix tree / compressed trie:** Linux kernel path lookup, Go HTTP routers (`httprouter`, `chi`), IP routing tables.
+- **Content-addressed block hashing:** Git trees, Docker layer caching, Merkle trees.
+
+Because causal attention means token $i$'s K/V vectors depend strictly on tokens $0..i$ (and the model weights / LoRA adapter), two prompts sharing the first 1,500 tokens produce **mathematically identical KV tensors** for those 1,500 tokens. Put the shared KV in a cache instead of burning tensor cores to recompute it.
+
+---
+
+## Full theory: RadixAttention vs Block Hashing, eviction, and working sets
+
+### 1. Two data structures used in production
+
+| Design | Used by | How lookup works | Granularity | Strengths & weaknesses |
+|---|---|---|---|---|
+| **Radix Tree (`RadixAttention`)** | **SGLang** (arXiv 2312.07104) | Longest-prefix match down compressed token-run edges; splits edges on partial match | Token-level (or page-aligned) | Exact longest match, natural LRU leaf eviction, easy tree visualizations; slightly more pointer bookkeeping |
+| **Chained Block Hashing (APC)** | **vLLM** Automatic Prefix Caching | Hash `(prev_block_hash, block_tokens)` for each full block into a hash map | Full block (`block_size=16`) | Dead-simple O(1) lookup, integrates trivially with `PagedAttention` blocks; misses partial-block tails (`<16` tok) |
+
+### 2. Why pinning matters (and causes subtle bugs if missed!)
+
+Suppose Request A hits a cached 1,500-token system prompt and begins running. Midway through A's prefill/decode, Request B arrives with a huge unique prompt and triggers cache eviction. If Request A's prefix nodes are **not pinned** (`pins++` on admission, `pins--` on completion), LRU eviction could reclaim physical blocks Request A is actively reading!
+
+In `pkg/radix/radix.go`:
+- `MatchAndPin(tokens)` walks the prefix, **splits any partially matched edge** so only the actually-used prefix is pinned, increments `pins` on every ancestor node along the path, and returns an `unpin()` closure.
+- `evict()` scans **only unpinned leaves** (`len(children) == 0 && pins == 0`) with the smallest `last` access timestamp. Internal nodes cannot be evicted before their children (because removing an ancestor breaks every child's causal prefix!).
+
+### 3. Working-set sizing: why agent/RAG ≠ multi-turn chat
+
+Compare two workloads with the **exact same 50,000-token cache**:
+- **RAG / system prompts:** Working set = $20 \times 1{,}500 = 30{,}000$ tokens $\le 50{,}000$ → **84.6% hit rate!**
+- **Multi-turn chat (200 concurrent conversations):** Each user resends their *entire growing history*. Working set is the sum of all 200 live histories (≫ 50,000 tokens!), and reuse distance is long → **17.6% hit rate** at 50k tokens! You need 200k–1M tokens (or CPU/SSD offloading like Mooncake/LMCache) to capture chat turns.
+
+<Callout kind="why" title="Prompt engineering IS systems engineering">
+
+Prefix caching rewards **strictly stable-first prompt ordering**:
+1. **Top (frozen):** system instructions, safety rules, tool JSON schemas, few-shot examples.
+2. **Middle (semi-stable):** tenant docs / conversation history (append-only — NEVER edit earlier messages!).
+3. **Bottom (volatile):** current timestamp, request ID, latest user query.
+
+Putting a dynamic `Current time: 2026-12-24 11:32:04` at token #10 destroys **100%** of prefix cache hits!
+
+</Callout>
+
+---
+
+## Interactive explorer: radix tree, edge splits & pinning
+
+Try these steps:
+1. Notice `RAG A` is **pinned (🔒)** while `RAG B` and `Agent C` are unpinned.
+2. Drag **Cache capacity** down from `20` → `10` tokens — watch **only unpinned leaves** get evicted while `RAG A` survives!
+3. Click **`+ Chat 1`** then **`+ Chat 2`** — watch the shared `SYS→CHAT→U1→M1→U2` prefix split and show green hit tokens!
+4. Click **`Unpin all`** to release `RAG A` and immediately watch overflow evict down to capacity.
+
+<RadixPrefixTree />
+
+---
+
+## How real systems do prefix caching
+
+<Callout kind="real" title="SGLang, vLLM & API Prompt Caching">
+
+- **SGLang (`RadixAttention`):** Maintains a unified pool of GPU KV blocks managed by a radix tree. Finished requests keep their KV in the tree (unpinned) instead of freeing immediately; new requests match longest prefix and pin. Also pairs with **cache-aware router** (`sglang-router`) to steer matching prefixes to the same replica (Chapter 09).
+- **vLLM (`--enable-prefix-caching`):** Chained Merkle-style hashing of full KV blocks (`hash(parent_hash, token_ids, lora_id, cache_salt)`). Free blocks with valid hashes sit on an LRU eviction queue and are popped cleanly when new memory is needed.
+- **Commercial APIs (Anthropic / OpenAI prompt caching):** Expose prefix caching as explicit/automatic breakpoints with TTLs and discounted cached-input pricing (verify current pricing, TTLs, and minimum token thresholds on vendor docs).
+
+</Callout>
+
+---
+
+## Failure modes & production gotchas
+
+<Callout kind="break" title="Security, correctness & router traps">
+
+1. **Cross-tenant timing side channel:** If Tenant A and Tenant B share a prefix cache without a tenant salt in the hash/root key, Tenant B can probe whether Tenant A recently queried a secret document by measuring TTFT (fast = cache hit, slow = miss)! Always isolate sensitive multi-tenant workloads by **per-tenant namespace / salt** (`cache_salt`).
+2. **Volatile tokens early in the prompt:** One timestamp, UUID, or shuffled JSON key list near position 0 collapses hit rate from 85% → 0%.
+3. **Random load balancing destroying cache locality:** Round-robin across 8 replicas cuts effective cache capacity by 8× for cold prompts and wastes hits until every replica warms up. Fix with **prefix-affinity routing** (Chapter 09).
+4. **Stale cache after model / LoRA / tokenizer swap:** Always include `model_version + lora_id + tokenizer_hash` in cache identity.
+
+</Callout>
+
+---
+
+## Papers to read
+
+- **Zheng et al. — *SGLang: Efficient Execution of Structured Language Model Programs* (arXiv 2312.07104):** Introduces RadixAttention and shows huge speedups on multi-turn, tree-of-thought, few-shot, and agentic programs.
+- **vLLM documentation — *"Automatic Prefix Caching"*:** Clean write-up of chained block hashing, eviction, and `cache_salt` tenant isolation.
+- **Mooncake (arXiv 2407.00079):** Takes prefix caching fleet-wide with a disaggregated KV-cache pool across HBM/DRAM/SSD.
+
+---
+
+## Lab walkthrough: real measured output
+
+Run `make lab CH=05`:
+
+<Measured source="make lab CH=05 (pkg/radix: RAG vs multi-turn chat hit rates)">
+
+| cache capacity (tokens) | Agent/RAG hit rate | Multi-turn chat hit rate |
+|---:|---:|---:|
+| 0 | 0.0% | 0.0% |
+| 5,000 | 32.2% | 1.5% |
+| 20,000 | 70.1% | 6.8% |
+| 50,000 | **84.6%** | **17.6%** |
+| 200,000 | 87.5% | 56.4% |
+| 1,000,000 | 87.5% (ceiling) | 83.5% |
+
+</Measured>
+
+<CodeExcerpt code={radixSrc} path="pkg/radix/radix.go" from="func (t *Tree) MatchAndPin(" title="Pinning + splitting a partial edge so active reads can't be evicted" />
+
+---
+
+## Build it yourself
+
+Open <Source path="labs/05-prefix-cache/exercise/exercise.go" /> and implement a radix tree with edge splitting, longest-prefix match, and size tracking. The oracle checks 500 random inserts/queries against a naive longest-common-prefix scan:
+
+```bash
+make exercise CH=05
+make solution CH=05
+```
+
+**Extension idea:** Replace pure LRU eviction in `pkg/radix` with **cost-aware eviction** (evict leaves with lowest `hit_count * recompute_cost / recency`) and measure hit-rate changes on the multi-turn chat trace.
+
+---
+
+## Interview questions & model answers
+
+<details>
+<summary>Q1. What conditions must hold for a prefix cache hit to be mathematically valid?</summary>
+
+(1) **Exact token-ID match from position 0** (causal masking means a single changed token invalidates *every* token after it!), (2) **Same model weights and LoRA adapter**, (3) **Same tokenizer and chat template**, (4) **Same tenant namespace / cache salt** (for security), and (5) KV blocks still resident in cache.
+
+</details>
+
+<details>
+<summary>Q2. Compare RadixAttention (tree) vs vLLM's Automatic Prefix Caching (block hashing).</summary>
+
+- **Radix tree:** Token-granular longest-prefix matching, explicit parent/child hierarchy, natural leaf-first LRU eviction, great for branching workflows (agents/beam search). Slightly more complex locking/splitting logic.
+- **Block hashing:** Hash of `(prev_hash, block_tokens)` for each full block (`B=16`). O(1) lookup, trivial integration with PagedAttention free lists, simpler concurrency. Trade-off: cannot share partial trailing blocks smaller than `block_size`.
+
+</details>
+
+<details>
+<summary>Q3. Why is the cache hit rate on multi-turn chat so much lower than on RAG at 50k tokens?</summary>
+
+RAG shares **few, small, hot** system prompts across thousands of users (working set $\ll$ cache size). Multi-turn chat has **many large, unique, growing** conversation histories — the working set is the sum of all active conversations, and the reuse distance (time until that specific user sends their next message) exceeds the LRU window of a 50k-token cache.
+
+</details>
+
+<details>
+<summary>Q4. Why must eviction only delete LEAF nodes, and what does pinning prevent?</summary>
+
+Every internal node is a required prefix for all of its descendants; deleting an internal node leaves orphaned KV blocks that cannot be validly attended to from position 0. **Pinning** (`ref/pin count > 0`) protects nodes currently being read by in-flight requests from eviction — preventing use-after-free corruption.
+
+</details>
+
+<details>
+<summary>Q5. What security vulnerability does a naive shared prefix cache introduce?</summary>
+
+A **timing side channel**: an attacker can submit a guessed sensitive prompt prefix and measure TTFT. A fast TTFT proves another tenant recently processed that exact prefix! Production multi-tenant platforms isolate caches using a per-tenant `cache_salt` mixed into the block hash (or per-tenant tree roots).
+
+</details>
+
+<details>
+<summary>Q6. How does prefix caching interact with load balancing across a GPU fleet?</summary>
+
+If a router uses blind round-robin, each prefix lands on a random replica — cold-missing repeatedly and shrinking effective cache capacity. You want **prefix-affinity routing** (consistent hashing on a prefix key, or tracking which replicas hold hot prefixes) *with load-aware overflow* so a single viral system prompt doesn't melt one GPU (Chapter 09).
+
+</details>
+
+<details>
+<summary>Q7. How should an agent harness format context to maximize prefix cache hits?</summary>
+
+Keep prompts **strictly append-only**: system prompt → tool schemas → static repo docs → historical turns (including verbatim assistant outputs/tool results) → latest user input. Never mutate earlier messages, never re-sort tool JSON keys non-deterministically, and move volatile metadata (timestamps, counters) to the **end** of the prompt.
+
+</details>
+
+<details>
+<summary>Q8. Does prefix caching speed up decode tokens too?</summary>
+
+No — prefix caching skips **compute-bound prefill** of the repeated tokens (slashing TTFT and freeing GPU cycles for other requests). Once generation starts, decode still reads the cached K/V from HBM on every step!
+
+</details>

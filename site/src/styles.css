@@ -1,0 +1,183 @@
+@import 'tailwindcss';
+@import 'katex/dist/katex.min.css';
+@import 'highlight.js/styles/github-dark.css';
+@plugin '@tailwindcss/typography';
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* Light theme (toggleable) */
+:root {
+  --bg: #f6f8fc;
+  --fg: #101625;
+  --muted: #52607a;
+  --card: #ffffff;
+  --sunk: #ebf0f8;
+  --line: #d4dce9;
+  --accent: #0891b2;
+  --accent-2: #7c3aed;
+  --good: #059669;
+  --bad: #e11d48;
+  --warn: #d97706;
+  --s1: #0891b2;
+  --s2: #7c3aed;
+  --s3: #059669;
+  --s4: #db2777;
+  --s5: #d97706;
+  --s6: #e11d48;
+  --glow: rgba(8, 145, 178, 0.14);
+}
+
+/* Default Dark Neon theme */
+.dark {
+  --bg: #070a12;
+  --fg: #e7eefb;
+  --muted: #8ea0c2;
+  --card: #0e1424;
+  --sunk: #05070e;
+  --line: #1d2a46;
+  --accent: #22d3ee;
+  --accent-2: #a78bfa;
+  --good: #34d399;
+  --bad: #fb7185;
+  --warn: #fbbf24;
+  --s1: #22d3ee;
+  --s2: #a78bfa;
+  --s3: #34d399;
+  --s4: #f472b6;
+  --s5: #fbbf24;
+  --s6: #fb7185;
+  --glow: rgba(34, 211, 238, 0.18);
+}
+
+@theme inline {
+  --color-bg: var(--bg);
+  --color-fg: var(--fg);
+  --color-muted: var(--muted);
+  --color-card: var(--card);
+  --color-sunk: var(--sunk);
+  --color-line: var(--line);
+  --color-accent: var(--accent);
+  --color-good: var(--good);
+  --color-bad: var(--bad);
+  --color-warn: var(--warn);
+  --font-sans: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  --font-mono: ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace;
+}
+
+html {
+  background: var(--bg);
+  color: var(--fg);
+}
+body {
+  background:
+    radial-gradient(ellipse 80% 45% at 50% -10%, rgba(34, 211, 238, 0.08), transparent 65%),
+    radial-gradient(ellipse 55% 40% at 88% 8%, rgba(167, 139, 250, 0.07), transparent 60%),
+    var(--bg);
+  min-height: 100vh;
+}
+:root:not(.dark) body {
+  background:
+    radial-gradient(ellipse 80% 45% at 50% -10%, rgba(8, 145, 178, 0.06), transparent 65%),
+    var(--bg);
+}
+
+input[type='range'] {
+  accent-color: var(--accent);
+}
+
+.neon-card {
+  box-shadow: 0 0 0 1px var(--line), 0 8px 30px rgba(0, 0, 0, 0.25);
+}
+.neon-card:hover {
+  box-shadow: 0 0 0 1px var(--accent), 0 0 24px var(--glow);
+}
+.neon-widget {
+  box-shadow: 0 0 0 1px var(--line), 0 0 36px rgba(34, 211, 238, 0.06);
+}
+:root:not(.dark) .neon-card,
+:root:not(.dark) .neon-widget {
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.06);
+}
+
+.prose {
+  --tw-prose-body: var(--fg);
+  --tw-prose-headings: var(--fg);
+  --tw-prose-links: var(--accent);
+  --tw-prose-bold: var(--fg);
+  --tw-prose-code: var(--fg);
+  --tw-prose-quotes: var(--muted);
+  --tw-prose-bullets: var(--accent);
+  --tw-prose-counters: var(--accent);
+  --tw-prose-hr: var(--line);
+  --tw-prose-th-borders: var(--line);
+  --tw-prose-td-borders: var(--line);
+  --tw-prose-captions: var(--muted);
+}
+.prose :where(h1):not(:where(.not-prose, .not-prose *)) {
+  letter-spacing: -0.025em;
+}
+.prose :where(h2):not(:where(.not-prose, .not-prose *)) {
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 0.35rem;
+  margin-top: 2.5rem;
+}
+.prose :where(code):not(:where(pre code)):not(:where(.not-prose, .not-prose *)) {
+  background: var(--sunk);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 0.1em 0.35em;
+  font-weight: 500;
+  color: var(--accent);
+}
+.prose :where(code):not(:where(pre code)):not(:where(.not-prose, .not-prose *))::before,
+.prose :where(code):not(:where(pre code)):not(:where(.not-prose, .not-prose *))::after {
+  content: none;
+}
+.prose :where(pre):not(:where(.not-prose, .not-prose *)) {
+  background: #060911;
+  border: 1px solid var(--line);
+  border-radius: 0.65rem;
+}
+.prose :where(table):not(:where(.not-prose, .not-prose *)) {
+  font-size: 0.85em;
+  font-variant-numeric: tabular-nums;
+  border-collapse: collapse;
+}
+.prose :where(thead th):not(:where(.not-prose, .not-prose *)) {
+  background: var(--sunk);
+  padding: 0.45rem 0.65rem;
+  border-bottom: 1px solid var(--line);
+}
+.prose :where(tbody td):not(:where(.not-prose, .not-prose *)) {
+  padding: 0.4rem 0.65rem;
+  border-bottom: 1px solid var(--line);
+}
+.prose :where(details):not(:where(.not-prose, .not-prose *)) {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 0.65rem 1rem;
+  margin: 0.65rem 0;
+  background: var(--card);
+  transition: border-color 0.15s ease;
+}
+.prose :where(details:hover):not(:where(.not-prose, .not-prose *)) {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--line));
+}
+.prose :where(details):not(:where(.not-prose, .not-prose *)) > summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--fg);
+}
+.prose :where(details[open]):not(:where(.not-prose, .not-prose *)) > summary {
+  margin-bottom: 0.6rem;
+  color: var(--accent);
+}
+.prose h2,
+.prose h3 {
+  scroll-margin-top: 5rem;
+}
+.katex-display {
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 0.4rem 0;
+}

@@ -1,0 +1,229 @@
+import { SGLangDepGraph } from './widgets/SGLangDepGraph'
+
+# SGLang: Architecture & Dependency Graph
+
+<Prereq>
+
+Every file path, line count, class/function name, directory total, and CLI flag on this page was verified directly against the local read-only clone at `~/dev/sglang` (commit **`30e076faf2`**, dated **2026-11-23**). Anything that requires a GPU or was not executed locally is explicitly marked **unverified**.
+
+Need background first? Start with the self-contained prerequisites: [Prereqs 1 · Inference & Scheduling](#/chapter/sglang-prereqs-inference) · [Prereqs 2 · Systems & Serving](#/chapter/sglang-prereqs-systems) · [Prereqs 3 · Python IPC, PyTorch, Triton & Rust](#/chapter/sglang-prereqs-stack). Ready to dive into every file? Open the [File-by-File Reading Guide](#/chapter/sglang-file-guide).
+
+</Prereq>
+
+## The question first
+
+Open `~/dev/sglang/python/sglang/srt/` and you face **over 700,000 lines of Python** across ~46 subdirectories, plus a Rust fleet router in `sgl-router/`.
+
+<Predict
+  id="ch16-overlap"
+  question="If a single Python process handled HTTP JSON parsing, tokenization, GPU scheduling, forward passes, AND incremental UTF-8 detokenization, what would bottleneck decode step time?"
+  options={[
+    'ZMQ IPC latency would dominate over GPU kernels',
+    'CPU work (JSON/tokenize/detokenize/scheduling) would stall the GPU between every 10 ms decode step!',
+    'PyTorch automatically hides Python GIL overhead inside CUDA streams',
+    'Only prefill would be affected; decode ignores CPU overhead',
+  ]}
+>
+
+**CPU work stalls the GPU between every decode step!** On a fast model where decode steps take only **6–15 ms**, even 2–3 ms of Python scheduling, tokenization, or UTF-8 detokenization adds a massive bubble!
+
+That is why SGLang separates responsibilities into **dedicated OS processes talking over ZMQ IPC** (`HTTP/FastAPI + TokenizerManager` ↔ `Scheduler` per TP/DP rank ↔ `DetokenizerManager`) AND runs `Scheduler.event_loop_overlap` to overlap CPU planning for step $t+1$ with GPU execution of step $t$.
+
+</Predict>
+
+## Interactive dependency graph & request lifecycle
+
+1. **Click any node** to inspect its verified files, classes, CLI flags, CUDA requirement badge, and link to its matching chapter in this course.
+2. Switch **Mode** to **`Trace Unified Request`** and press **▶ Play** to trace a single HTTP request from `sgl-router` all the way to `AttentionBackend`, `Sampler`, `DetokenizerManager`, and back.
+3. Switch **Mode** to **`Trace P/D Disaggregated`** to see how `PrefillBootstrapQueue` and `DecodeReqToTokenPool` split prefill from decode.
+4. Toggle **Filter → `Backend / No CUDA`** to see how much of SGLang is pure distributed-systems & scheduling code!
+
+<SGLangDepGraph />
+
+---
+
+## Multi-process & IPC architecture
+
+Compare SGLang's real runtime directly against the Go capstone `miniserve` you studied in [Chapter 12](#/chapter/capstone-miniserve):
+
+```text
+                       ┌──────────────────────┐
+Client ──HTTP / SSE───▶│   sgl-router (Rust)  │  (optional fleet LB + KV-aware tree / sgl-kv-indexer)
+                       └──────────┬───────────┘
+                                  ▼
+                       ┌──────────────────────┐
+                       │  http_server.py      │  FastAPI + ORJSONRoute (openai/, anthropic/, /generate)
+                       │  TokenizerManager    │  tokenize + ReqState map + SSE correlation
+                       └─────┬──────────▲─────┘
+                    ZMQ IPC  │          │  ZMQ text deltas
+                             ▼          │
+                       ┌──────────────────────┐
+                       │  Scheduler process   │  (1 per TP/DP rank, run_scheduler_process)
+                       │  event_loop_overlap  │  RadixCache + PrefillAdder + ScheduleBatch
+                       │  TpModelWorker       │  ModelRunner -> ForwardBatch -> AttentionBackend
+                       └──────────┬───────────┘
+                         ZMQ out  │  output token IDs
+                                  ▼
+                       ┌──────────────────────┐
+                       │  DetokenizerManager  │  (run_detokenizer_process)
+                       │  incremental UTF-8   │  trim_matched_stop
+                       └──────────────────────┘
+```
+
+- **Why ZMQ between processes instead of Python threads?** To sidestep the Python GIL and isolate CPU-heavy string processing from the tight GPU dispatch loop.
+- **Why `msgpack` / safe serialization in `io_struct.py`?** SGLang's own `docs/docs/developer_guide/contribution_guide.mdx` explicitly forbids `pickle.loads()`, `pickle.load()`, or `recv_pyobj()` on untrusted or network-received data.
+- **Overlap scheduling (`Scheduler.event_loop_overlap`):** While GPU stream executes step $t$'s `ForwardBatch`, the CPU prepares step $t+1$'s `ScheduleBatch`, checks `RadixCache`, and processes step $t-1$'s output tokens — hiding CPU overhead behind GPU time.
+
+---
+
+## Verified codebase census (`~/dev/sglang`, commit `30e076faf2`)
+
+### Major `python/sglang/srt/` directories
+
+| Directory | `.py` files | Total lines | Backend/No-CUDA friendly? | Primary role |
+|---|---:|---:|:---:|---|
+| `layers/` | 496 | 242,728 | No (GPU/kernels) | Attention backends, quantization, sampler, MoE, linear |
+| `models/` | 345 | 217,065 | Partial (boilerplate) | Model definitions (Llama, DeepSeek, Qwen, etc.) |
+| `mem_cache/` | 222 | 118,979 | **Yes (logic)** | RadixCache, allocators, KV pools, HiCache L2/L3, unified `kv/` |
+| `managers/` | 69 | 51,295 | **Yes (logic)** | Scheduler, Tokenizer/Detokenizer, TpWorker, `scheduler_components/` |
+| `hardware_backend/` | 121 | 44,164 | No (vendor HW) | Hardware-specific paths (CPU/AMD/NPU/etc.) |
+| `disaggregation/` | 45 | 39,297 | **Yes (ctrl plane)** | Prefill/Decode bootstrap, KV transfer backends (`mooncake/`, `nixl/`, `mori/`) |
+| `speculative/` | 76 | 38,333 | Mixed | Draft workers (`BaseSpecWorker`, EAGLE, DFLASH, DSPARK, `cpp_ngram`) |
+| `multimodal/` | 131 | 36,265 | Mixed | Vision/audio preprocessing & caches |
+| `entrypoints/` | 78 | 33,368 | **Yes** | FastAPI server, OpenAI/Anthropic endpoints, `Engine` API |
+| `model_executor/` | 75 | 29,625 | Partial | `ModelRunner`, `ForwardBatch`, `ForwardMode`, CUDA Graph configs |
+| `arg_groups/` | 93 | 26,643 | **Yes** | Modular CLI flag definitions (`fields/*.py`) & validation hooks |
+| `lora/` | 70 | 22,906 | Mixed | LoRA registry, eviction, overlap loader, Marlin/Triton runners |
+| `configs/` | 98 | 22,841 | **Yes** | Model & config parsers |
+| `function_call/` | 53 | 18,213 | **Yes** | Tool-call parsers |
+| `distributed/` | 40 | 16,030 | Mixed | TP/PP/DP/EP collective wrappers |
+| `utils/` | 60 | 15,370 | **Yes** | Shared helpers |
+| `model_loader/` | 23 | 12,655 | Partial | Weight loading formats |
+| `observability/` | 17 | 9,193 | **Yes** | Prometheus metrics, stage timers, tracing, request logger |
+| `sampling/` | 29 | 5,989 | **Yes** | `SamplingParams`, `SamplingBatchInfo`, penalties, stop regex |
+| `eplb/` | 13 | 4,355 | Partial | Expert Parallelism Load Balancing (MoE) |
+| `constrained/` | 10 | 3,087 | **Yes** | `GrammarManager`, XGrammar / llguidance / Outlines backends |
+
+### Core files you will actually read (with verified line counts)
+
+| File | Lines | Core classes / entrypoints |
+|---|---:|---|
+| `srt/managers/scheduler.py` | 7,296 | `Scheduler`, `event_loop_normal`, `event_loop_overlap`, `get_next_batch_to_run`, `run_batch`, `process_batch_result` |
+| `srt/mem_cache/memory_pool.py` | 6,701 | `ReqToTokenPool`, `MambaPool`, `HybridReqToTokenPool`, `KVWriteLoc` |
+| `srt/disaggregation/decode.py` | 4,597 | `DecodeReqToTokenPool`, `DecodeRequest`, `alloc_for_decode_prealloc` |
+| `srt/managers/tokenizer_manager.py` | 4,567 | `TokenizerManager`, `ReqState`, `ServerStatus`, `SignalHandler` |
+| `srt/entrypoints/openai/serving_chat.py` | 3,957 | `OpenAIServingChat.handle_request`, `ThinkingMode` |
+| `srt/managers/schedule_batch.py` | 3,695 | `Req`, `ScheduleBatch`, `ReqKvInfo`, `NextBatchPlan`, `retract_all` |
+| `srt/entrypoints/http_server.py` | 3,378 | `ORJSONRoute`, `ORJSONRequest`, `ready`, `health_generate`, `lifespan` |
+| `srt/observability/metrics_collector.py` | 3,145 | `SchedulerStats`, `DPBalanceStats`, `QueueCount` |
+| `srt/managers/io_struct.py` | 3,043 | `BaseReq`, `BaseBatchReq`, `SessionParams`, `msgpack_encode` |
+| `srt/model_executor/model_runner.py` | 2,682 | `ModelRunner`, `ModelRunnerOutput` |
+| `srt/managers/schedule_policy.py` | 2,546 | `SchedulePolicy`, `PrefillAdder`, `CacheAwarePolicy`, `CacheAgnosticPolicy` |
+| `srt/model_executor/forward_batch_info.py` | 2,477 | `ForwardBatch.init_new`, `PPProxyTensors` |
+| `srt/entrypoints/engine.py` | 2,227 | `Engine.generate`, `Engine.async_generate`, `init_tokenizer_manager` |
+| `srt/disaggregation/prefill.py` | 2,168 | `PrefillBootstrapQueue`, `SchedulerDisaggregationPrefillMixin` |
+| `srt/layers/sampler.py` | 1,063 | `Sampler.forward` |
+| `srt/server_args.py` | 988 | `ServerArgs`, `PortArgs`, `prepare_server_args` |
+| `srt/mem_cache/base_prefix_cache.py` | 953 | `CacheRequestHandle`, `PrefixCacheTrait`, `MatchPrefixParams`, `InsertParams` |
+| `srt/mem_cache/radix_cache.py` | 839 | `RadixCache`, `RadixKey`, `TreeNode` |
+| `srt/managers/tp_worker.py` | 809 | `BaseTpWorker`, `TpModelWorker` |
+| `srt/mem_cache/allocator/base.py` | 432 | `BaseTokenToKVPoolAllocator` |
+| `srt/constrained/base_grammar_backend.py` | 512 | `BaseGrammarBackend`, `BaseGrammarObject`, `GrammarMask` |
+| `srt/managers/detokenizer_manager.py` | 510 | `DetokenizerManager`, `run_detokenizer_process` |
+| `srt/layers/attention/base_attn_backend.py` | 496 | `AttentionBackend`, `init_forward_metadata` |
+| `srt/speculative/base_spec_worker.py` | 438 | `BaseSpecWorker`, `EagleDraftWorkerBase` |
+| `srt/constrained/grammar_manager.py` | 343 | `GrammarManager` |
+| `srt/observability/scheduler_stage_metrics.py` | 197 | `SchedulerStageMetricsRecorder` |
+| `srt/model_executor/forward_mode.py` | 132 | `ForwardMode`, `CaptureHiddenMode` |
+
+---
+
+## Inside `mem_cache/`: the 6-layer stack
+
+From `python/sglang/srt/mem_cache/README.md`, SGLang enforces strict downward-only layering (lower layers never import higher ones):
+
+```text
+scheduler / model_runner / attention backend
+  └─▶ allocation.py      per-batch allocation policy (batch -> out_cache_loc)
+       └─▶ hybrid_cache/ multi-pool router (layer_id -> pool)
+            └─▶ allocator/  "give me N slots" (BaseTokenToKVPoolAllocator)
+                 └─▶ pool/ (device L1)  --hicache-->  pool_host/ (L2)  -->  storage/ (L3: file/NIXL/HF3FS/Mooncake)
+```
+
+Alongside that vertical stack sits the **prefix cache axis** (`radix_cache.py`, `pure_swa_radix_cache.py`, converging onto `unified_cache/`), plus the opt-in **Unified Memory** byte arena (`--enable-unified-memory`, `mem_cache/kv/`) where freeing is **logical immediately** and physical reuse waits until any forward that could still read the page completes.
+
+---
+
+## Course chapters → verified SGLang files & CLI flags
+
+Every flag below was verified in `python/sglang/srt/arg_groups/fields/*.py`:
+
+| Course chapter | SGLang files | Verified CLI flags |
+|---|---|---|
+| [Ch 01 · Roofline](#/chapter/gpu-roofline) | `model_runner.py`, `base_attn_backend.py` | `--mem-fraction-static`, `--cuda-graph-max-bs`, `--enable-mfu-metrics` |
+| [Ch 02 · KV Cache](#/chapter/kv-cache) | `mem_cache/memory_pool.py`, `sampling/sampling_params.py` | `--kv-cache-dtype`, `--context-length`, `--page-size` |
+| [Ch 03 · Batching](#/chapter/batching) | `managers/scheduler.py`, `schedule_policy.py`, `schedule_batch.py` | `--max-running-requests`, `--max-queued-requests`, `--schedule-policy`, `--shortest-prefill-aging-factor`, `--disable-overlap-schedule` |
+| [Ch 04 · Paged KV](#/chapter/paged-kv) | `mem_cache/allocator/{base,paged,token}.py`, `mem_cache/kv/` | `--page-size`, `--enable-unified-memory`, `--enable-page-major-kv-layout` |
+| [Ch 05 · Prefix Cache](#/chapter/prefix-cache) | `mem_cache/radix_cache.py`, `unified_cache/`, `pool_host/` | `--disable-radix-cache`, `--radix-eviction-policy`, `--radix-cache-backend`, `--enable-hierarchical-cache`, `--enable-session-radix-cache` |
+| [Ch 06 · Chunked Prefill](#/chapter/chunked-prefill) | `managers/schedule_policy.py` (`PrefillAdder`), `scheduler_components/dynamic_chunk_sizer.py` | `--chunked-prefill-size`, `--max-prefill-tokens`, `--enable-dynamic-chunking`, `--prefill-decode-interval` |
+| [Ch 07 · Speculative](#/chapter/speculative) | `speculative/base_spec_worker.py`, `eagle_info.py`, `dflash_worker_v2.py` | `--speculative-algorithm`, `--speculative-num-steps`, `--speculative-eagle-topk`, `--speculative-num-draft-tokens`, `--speculative-use-rejection-sampling` |
+| [Ch 08 · Quant & Parallel](#/chapter/quantization-parallelism) | `layers/quantization/`, `distributed/`, `eplb/` | `--quantization`, `--tp-size`, `--pp-size`, `--ep-size`, `--attn-dp-size`, `--enable-eplb` |
+| [Ch 09 · Disagg & Router](#/chapter/disaggregation-routing) | `disaggregation/{prefill,decode}.py`, `sgl-router/src/policies_reorg/` | `--disaggregation-mode`, `--disaggregation-transfer-backend`, `--disaggregation-decode-enable-radix-cache`, `--disaggregation-bootstrap-port` |
+| [Ch 10 · Observability](#/chapter/observability-evals-failures) | `observability/metrics_collector.py`, `scheduler_stage_metrics.py` | `--enable-metrics`, `--enable-metrics-for-all-schedulers`, `--log-schedule-decisions`, `--log-requests`, `--bucket-time-to-first-token`, `--bucket-inter-token-latency` |
+| [Ch 11 · Constrained / Agents](#/chapter/agent-runtime) | `constrained/grammar_manager.py`, `function_call/`, `session/` | `--grammar-backend`, `--enable-lora`, `--enable-session-radix-cache` |
+| [Ch 12 · Capstone](#/chapter/capstone-miniserve) | `entrypoints/http_server.py`, `tokenizer_manager.py`, `detokenizer_manager.py` | `--host`, `--port`, `--tokenizer-worker-num`, `--detokenizer-worker-num`, `--grpc-mode` |
+
+---
+
+## Note on `--chat-routing reorg` in `sgl-router`
+
+From `sgl-router/ARCHITECTURE.md`, note that the modern bucketed routing path is selected with `--chat-routing reorg`:
+- **Unified & prefill groups** rank load by vector: estimated prefill queue time → waiting uncached tokens → waiting requests → running requests → in-flight requests.
+- **Decode groups** rank by waiting/running requests → KV usage (and use `power_of_two` unless overridden with `session_aware`).
+- **`cache_aware` balanced mode** switches away from prefix owner **A** to candidate **B** only when `load(A) > load_factor × load(B)` **AND** `load(A) - load(B) > load_gap` (defaults: factor 2, gap 1024 tokens or 4 requests).
+
+---
+
+## Interview questions comparing real SGLang vs toy models
+
+<details>
+<summary>Q1. Why does SGLang use `enable-overlap-schedule` (default on) instead of a simple single loop like `miniserve`?</summary>
+
+In `miniserve`, sleeping simulates GPU work sequentially with scheduling. On real GPUs, executing `Scheduler.get_next_batch_to_run`, radix tree updates, and batch packing on Python CPU takes milliseconds — directly adding idle gaps between GPU kernel launches. `Scheduler.event_loop_overlap` pipelines CPU preparation for iteration $t+1$ concurrently while the GPU runs iteration $t$.
+
+</details>
+
+<details>
+<summary>Q2. Compare `pkg/radix` in this repo with SGLang's `RadixCache` and `unified_cache/`.</summary>
+
+`pkg/radix` is a 155-line single-tree LRU cache. SGLang's `mem_cache/radix_cache.py` (839 L) adds `RadixKey` page-alignment/bigram keys, namespace isolation, checkpointing, and integrates with the 6-layer allocator/pool/HiCache L2/L3 stack — while hybrid models (Full + SWA + Mamba state) are converging onto `unified_cache/`.
+
+</details>
+
+<details>
+<summary>Q3. Why is `DetokenizerManager` a separate process from `Scheduler`?</summary>
+
+Incremental UTF-8 detokenization and stop-string regex trimming (`trim_matched_stop`) are purely CPU/string operations whose cost scales with batch size and output length. Isolating them in `detokenizer_manager.py` prevents Python string overhead from delaying the next GPU iteration inside `Scheduler`.
+
+</details>
+
+<details>
+<summary>Q4. In SGLang P/D disaggregation, why does `PrefillBootstrapQueue` exist before running prefill?</summary>
+
+A prefill engine must not compute KV blocks it has nowhere to send. `PrefillBootstrapQueue` coordinates remote memory preallocation on the decode engine (`DecodeReqToTokenPool`) and establishes the transfer handshake (Mooncake/NIXL/Mori/etc.) before executing the compute-bound prompt forward pass.
+
+</details>
+
+<details>
+<summary>Q5. Notice SGLang deprecated `--enable-dp-attention` in favor of `--attn-dp-size <N>` — why do real serving engines care about DP attention?</summary>
+
+Under pure TP, every GPU replicates the same KV cache reads or splits heads evenly across ranks. For MLA/MoE models (like DeepSeek), running Data Parallel attention lets different ranks hold **independent user batches' KV caches** (dramatically multiplying effective KV capacity and cutting attention All-Reduce traffic) while still using EP for sparse FFN experts.
+
+</details>
+
+<details>
+<summary>Q6. Where does structured output / JSON schema enforcement actually execute in SGLang?</summary>
+
+`GrammarManager` (`srt/constrained/grammar_manager.py`) compiles and tracks grammar state machines asynchronously (supporting XGrammar, llguidance, Outlines backends) and produces a **vocab bitmask** (`GrammarMask`) applied right before `Sampler.forward` — ensuring invalid tokens receive probability 0 without halting the scheduler for compilation.
+
+</details>

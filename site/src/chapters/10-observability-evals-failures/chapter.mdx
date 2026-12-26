@@ -1,0 +1,216 @@
+import obsSrc from '@repo/pkg/observe/observe.go?raw'
+import { ServingObservabilityLab } from './widgets/ServingObservabilityLab'
+
+# Observability, Evals & Failure Injection
+
+<Prereq>
+
+Builds on your SRE observability instincts (SLOs, error budgets, histograms) and ties together every failure mode from Chapters 01–09.
+
+</Prereq>
+
+## The question first
+
+Your Grafana dashboard is **100% GREEN**: throughput actually **doubled**, TTFT p99 dropped from 400 ms to **190 ms**, ITL is a silky **24 ms**, 429s are **0%**, and KV utilization is a calm **41%**.
+
+Then your Slack explodes: users say the model suddenly started outputting broken JSON and hallucinating API keys.
+
+<Predict
+  id="ch10-silent"
+  question="What broke — and what was missing from your production dashboard?"
+  options={[
+    'DNS latency spike on the client side',
+    'A bad quantization / chat-template / sampling rollout caused SILENT quality drift — and you had NO eval gate!',
+    'CUDA out-of-memory error',
+    'Prefix cache evicted too slowly',
+  ]}
+>
+
+**Silent quality drift!** A misconfigured INT4 quantization, broken chat template, wrong tokenizer special token, or flipped RoPE scaling often makes the engine **faster and greener** on every infrastructure metric while destroying output quality. Latency dashboards can **never** catch semantic regressions — only **deterministic canary eval gates + KL-divergence checks** can!
+
+</Predict>
+
+## Backend intuition: goodput vs vanity RPS + error budgets
+
+In traditional microservices, "200 OK" mostly means the response is correct. In LLM serving, **two brand-new things lie to you**:
+1. **Raw tokens/sec is a vanity metric:** Past saturation, a server can hit its **highest-ever tokens/s** (2,025 tok/s in Lab 10!) while **goodput collapses from 99.2% → 31.5%** because half the requests are rejected or blow past their TTFT SLO!
+2. **HTTP 200 can contain garbage:** A 200 OK SSE stream with bad quantization or truncated tool JSON passes HTTP uptime checks 100% of the time.
+
+---
+
+## Full theory: goodput, burn-rate alerts, failure drills & eval gates
+
+### 1. Goodput definition
+
+$$\text{Goodput RPS} = \frac{\bigl|\{r : \text{status}(r)=200 \;\land\; \text{TTFT}(r) \le S_{\text{TTFT}} \;\land\; \text{ITL}_{p99}(r) \le S_{\text{ITL}}\}\bigr|}{T_{\text{window}}}$$
+
+Always optimize **goodput per dollar (or per GPU)**, never raw tokens/sec.
+
+### 2. Multi-window burn-rate alerting (Google SRE Book)
+
+For an SLO target $S$ (e.g., $99.9\%$), your error budget is $1 - S = 0.001$ (0.1%). The **burn rate** is:
+
+$$\text{BurnRate} = \frac{\text{observed error rate}}{1 - S}$$
+
+- Burn rate **1×**: exhausts 100% of your 30-day error budget in 30 days.
+- Burn rate **14.4×** (e.g., 1.44% error rate on a 99.9% SLO): exhausts **2% of the entire month's budget in 1 hour** → **PAGE immediately** when BOTH the 5-min AND 1-hour windows breach!
+- Burn rate **3×**: slow leak → **ticket** (no 3 AM wake-up).
+
+### 3. The 5 golden failure signatures to memorize
+
+| Symptom | Tok/s | TTFT p99 | ITL p99 | KV% | Preempt/m | 429% | Eval% |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **Healthy** | 1,520 | 380 ms | 42 ms | 62% | 0.2 | 0.4% | 92% |
+| **KV preemption storm** | 940 ↓ | 6,200 ms ↑ | 95 ms | **96% ↑** | **48 ↑** | 4.5% | 92% |
+| **Long-prompt ITL stall** | 1,120 | 4,100 ms ↑ | **736 ms ↑** | 68% | 0.5 | 1.0% | 92% |
+| **429 retry storm** | 1,680 | 9,800 ms ↑ | 68 ms | 81% | 3.1 | **47.2% ↑** | 91.5% |
+| **Silent quality drift** | **2,890 ↑** | **190 ms ↓** | **24 ms ↓** | **41% ↓** | **0.0** | **0.0%** | **61% ↓** |
+
+### 4. Canary & eval gates before promoting any engine change
+
+Every change to **weights, quantization, KV dtype, sampling config, chat template, or attention kernels** must pass a tiered deploy gate:
+1. **Offline golden regression set** (deterministic seeds, `T=0`, exact match + tool-JSON schema validity + coding unit tests + needle-in-a-haystack long-context retrieval).
+2. **Logit KL divergence check** against the FP16 baseline (catches subtle numerical corruption before it flips user-visible answers).
+3. **Shadow traffic / canary %** with **automated rollback** on BOTH goodput SLOs AND sampled quality eval pass rate.
+
+---
+
+## Interactive explorer: diagnose incidents from telemetry
+
+Toggle across the 5 scenarios, adjust **TTFT / ITL SLO** sliders, guess the failure mode, and click **`Reveal root cause →`**! Notice how **`Silent`** flips the infra dashboard to bright **GREEN** while Eval pass % drops to **61%**.
+
+<ServingObservabilityLab />
+
+---
+
+## How real systems expose telemetry
+
+<Callout kind="real" title="Prometheus metrics in vLLM, SGLang & miniserve">
+
+Key metrics to export and scrape (verify exact metric name prefixes per engine version):
+- **Latency histograms** (never summaries / averaged quantiles!): `ttft_seconds`, `itl_seconds` / `tpot_seconds`, `e2e_seconds`, `step_seconds` (use proper HDR/native histograms or tight bucket edges around 10–100 ms for ITL!).
+- **Saturation gauges:** `num_requests_waiting`, `num_requests_running`, `kv_cache_usage_perc` / `kv_used_blocks`.
+- **Health/pressure counters:** `num_preemptions_total`, `prefix_cache_hits_total`, `requests_rejected_429_total`, `requests_cancelled_total`.
+- **Note on `miniserve`:** `cmd/loadgen` now supports optional `-ttft-slo` and `-itl-slo` flags to measure true goodput RPS against a live server!
+
+</Callout>
+
+---
+
+## Failure modes & production gotchas
+
+<Callout kind="break" title="Measurement traps that fool senior engineers">
+
+1. **Coordinated omission in load testing:** A closed-loop benchmark (e.g., 32 threads waiting for a reply before sending the next) hides stalls because a slow server automatically slows the client! Always use **open-loop Poisson load** measured from the *scheduled* send time (just like `cmd/loadgen`).
+2. **Averaging pod p99s:** Percentiles do not average! Combine raw histogram bucket counters across replicas before computing fleet p99.
+3. **Retry storms without jitter:** When bounded queues return HTTP 429, clients retrying immediately multiply offered load 3×–10× and pin the server at saturation permanently. Enforce `Retry-After` + exponential backoff + full jitter.
+
+</Callout>
+
+---
+
+## Papers & references to read
+
+- **Google SRE Book (Beyer et al.):** Chapters on Service Level Objectives, Alerting on SLOs, and Multi-window Multi-burn-rate Alerts (free online).
+- **DistServe (arXiv 2401.09670):** Uses **goodput** as the primary optimization objective instead of raw throughput.
+- **EleutherAI `lm-evaluation-harness`:** Standard open-source harness for reproducible LLM regression evals (verify current task configs/APIs).
+
+---
+
+## Lab walkthrough: real measured output
+
+Run `make lab CH=10`:
+
+<Measured source="make lab CH=10 (pkg/observe: raw tok/s vs goodput RPS, SLO TTFT<=0.50s, ITL<=0.06s)">
+
+| req/s | raw RPS | tok/s | goodput RPS | goodput% | 429% | TTFT ok% |
+|---:|---:|---:|---:|---:|---:|---:|
+| 6 | 6.00 | 832 | 5.95 | **99.2%** | 0.0% | 100.0% |
+| 10 | 10.00 | 1,406 | 9.52 | 95.2% | 0.0% | 99.7% |
+| 14 | 14.00 | 1,941 | **12.40** | 88.6% | 0.0% | 98.1% |
+| 18 | 14.30 | 1,993 | 10.27 ↓ | 57.0% | 20.6% | 87.5% |
+| 24 | 14.42 | **2,025 ↑** | **7.55 ↓** | **31.5% ↓** | 39.9% | 70.8% |
+
+</Measured>
+
+Look at that textbook divergence: between 14 and 24 req/s, **raw tok/s climbs from 1,941 → 2,025**, while **goodput RPS crashes from 12.40 → 7.55!**
+
+**Canary eval gate verdict:** `baseline=92.0%`, `candidate=61.0%`, `meanKL=0.380` → **`ROLLBACK`** (failed pass-rate floor, max drop, and KL gate simultaneously).
+
+<CodeExcerpt code={obsSrc} path="pkg/observe/observe.go" from="func EvalGate(" title="Canary eval gate catching silent drift" />
+
+---
+
+## Build it yourself
+
+Open <Source path="labs/10-observability-evals-failures/exercise/exercise.go" /> and implement `ComputeGoodput`, `BurnRate`, and `DiagnoseIncident`. Run:
+
+```bash
+make exercise CH=10
+make solution CH=10
+```
+
+---
+
+## Interview questions & model answers
+
+<details>
+<summary>Q1. What is goodput, and why is optimizing raw tokens/s dangerous?</summary>
+
+Goodput is the rate of requests (or tokens) that **succeed AND meet every latency SLO** (e.g., TTFT ≤ 500 ms and ITL p99 ≤ 60 ms). Raw tokens/s continues climbing slightly past saturation as batches fill, even while queues explode, 429s spike, and real users abandon slow streams — making raw throughput look "better" during an outage.
+
+</details>
+
+<details>
+<summary>Q2. Which 6 metrics would you put on the top row of an LLM serving dashboard?</summary>
+
+1. **Goodput RPS & SLO attainment %** (TTFT + ITL)
+2. **TTFT p50/p99** and **ITL p50/p99** histograms
+3. **Queue depth & waiting tokens** (leading overload indicator)
+4. **KV cache utilization %**
+5. **Preemption rate / min** (livelock detector)
+6. **429 / error / cancellation rates** (plus sampled **eval pass rate** on a separate quality row!)
+
+</details>
+
+<details>
+<summary>Q3. How do you detect silent quality regressions after deploying a quantized model or engine upgrade?</summary>
+
+Gate every rollout with: (1) deterministic golden evals covering your real tasks (JSON tool schemas, coding, math, long-context retrieval), (2) **logit KL divergence** vs the FP16 baseline on a calibration set, (3) shadow traffic diffing, and (4) online user-feedback signals (thumbs-down, retry/regeneration rate, tool-call parse failures).
+
+</details>
+
+<details>
+<summary>Q4. Explain coordinated omission and how to load-test an LLM server honestly.</summary>
+
+In a closed-loop load test (fixed concurrency waiting for each response), when the server stalls for 5 seconds, the client stops sending new requests for 5 seconds — systematically under-counting tail latency. Honest testing uses an **open-loop Poisson generator** sending strictly on schedule and measuring latency from the **scheduled** send timestamp (`cmd/loadgen`).
+
+</details>
+
+<details>
+<summary>Q5. Why must you never average pod p99 latencies in Prometheus?</summary>
+
+Quantiles are non-linear and non-additive. If 19 pods serve 5,000 fast requests and 1 sick/whale pod serves 100,000 slow requests, averaging the 20 pod p99s treats a 5k-req pod identically to a 100k-req pod — hiding massive real-user pain. Always aggregate **additive histogram buckets** first (`histogram_quantile(0.99, sum by (le) (rate(...)))`).
+
+</details>
+
+<details>
+<summary>Q6. Explain a 429 retry storm and how to stop it at both server and client.</summary>
+
+When a bounded queue sheds load with HTTP 429, naive clients retry immediately in a tight loop, doubling or tripling arrival rate and locking the service in saturation. Fix: **server** returns `Retry-After` with randomized spread + sheds expired deadlines early; **client** uses exponential backoff with full jitter, a bounded retry budget, and a circuit breaker.
+
+</details>
+
+<details>
+<summary>Q7. How do you run a safe failure-injection drill on an inference fleet?</summary>
+
+Inject faults in staging/canary with blast-radius limits: kill a replica mid-SSE stream (verify clean client retry/error), inject slow steps (verify router outlier ejection), force KV pressure (verify preemption + watermark stability without OOM), send a poison max-length prompt (verify fast `400/ErrTooLong`), and replay a broken template (verify canary eval gate triggers rollback).
+
+</details>
+
+<details>
+<summary>Q8. Why does multi-window burn-rate alerting beat static threshold alerts like `p99 > 500ms for 1m`?</summary>
+
+Static 1-minute thresholds page on harmless micro-spikes (alert fatigue) while missing slow leaks that burn 100% of your error budget over a week. Pairing a short window (5 min) and long window (1 hour) tied to error-budget burn rate pages **only** when a real, sustained threat jeopardizes the monthly SLO.
+
+</details>

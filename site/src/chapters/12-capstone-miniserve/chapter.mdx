@@ -1,0 +1,172 @@
+import engSrc from '@repo/internal/miniserve/engine.go?raw'
+import { MiniserveWorkbench } from './widgets/MiniserveWorkbench'
+
+# Capstone: `miniserve` — A Mini Inference Server in Go
+
+<Prereq>
+
+Ties together Chapters **01** (roofline step time), **03** (continuous vs static batching), **04** (paged KV + preemption), **06** (chunked prefill token budget), and **10** (Prometheus metrics + open-loop loadgen) into one real, race-tested Go HTTP/SSE server!
+
+</Prereq>
+
+## What you built (architecture overview)
+
+```text
+client ──HTTP/SSE──▶ http.go ──Submit (bounded queue, 429 + Retry-After)──▶ scheduler goroutine
+                         ▲                                                       │
+                         └──── token events (per-request buffered chan) ─────────┤
+                                                                                 ▼
+                                                                  paged KV (pkg/kv) + roofline sleep
+/metrics (Prometheus text): queue depth, running seqs, KV blocks, TTFT/ITL/E2E/step histograms, 429s, preemptions
+```
+
+Instead of needing an $30,000 H100, `miniserve` replaces **only** the matrix multiplication with `time.Sleep(simDT / timeScale)` driven by `pkg/model.StepTime`. **Every single systems mechanism is 100% real Go code** verified under `-race`:
+- Single scheduler goroutine owning all mutable batch & KV state (zero lock contention on the hot path!).
+- Non-blocking `Submit` with bounded queue → fast **`429 Too Many Requests` + `Retry-After`**.
+- Immediate **cancellation on client disconnect** (`ctx.Done()` checked every iteration → frees slot & KV blocks).
+- **Preemption by recompute** when `kv.Paged.Append` hits zero free blocks (still delivers every single token with zero duplicates/drops!).
+- **Graceful shutdown drain** on `SIGTERM` (`Shutdown(ctx)` stops admitting, drains in-flight SSE streams).
+- **Open-loop Poisson load generator** (`cmd/loadgen`) with optional `-ttft-slo` / `-itl-slo` goodput reporting.
+
+---
+
+## Interactive benchmark explorer (`bench/results.md`)
+
+Click across simulated arrival rates (`5` → `10` → `15` → `25 req/s`) to inspect the exact data measured by `make bench` (`time-scale 10`, `15s` per point, `chunked budget = 512`):
+
+<MiniserveWorkbench />
+
+---
+
+## Real measured benchmark table
+
+<Measured source="make bench (bench/results.md, time-scale 10, duration 15s/point)">
+
+| config | rate/s | ok | 429 | err | tok/s | TTFT p50 | TTFT p99 | ITL p50 ms | ITL p99 ms | E2E p99 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| static | 5.0 | 756 | 0 | 0 | 595 | 5.275 s | 15.567 s | 21.3 | 22.7 | 19.67 s |
+| static | 10.0 | 1,422 | 62 | 0 | 738 | 52.735 s | 94.131 s | 21.6 | 23.2 | 97.41 s |
+| static | 15.0 | 1,423 | 745 | 0 | 725 | 71.001 s | 107.301 s | 21.5 | 23.2 | 110.49 s |
+| static | 25.0 | 1,426 | 2,251 | 0 | 743 | 87.853 s | 99.523 s | 21.4 | 23.2 | 103.76 s |
+| continuous | 5.0 | 756 | 0 | 0 | 629 | **0.064 s** | **0.246 s** | 12.5 | 61.7 | **10.91 s** |
+| continuous | 10.0 | 1,484 | 0 | 0 | **1,193** | **0.087 s** | **0.385 s** | 21.8 | 62.6 | **14.41 s** |
+| continuous | 15.0 | 2,168 | 0 | 0 | **1,699** | 5.511 s | 7.934 s | 23.3 | 63.6 | 24.38 s |
+| continuous | 25.0 | 2,617 | 1,060 | 0 | **1,724** | 35.907 s | 39.616 s | 23.9 | 63.7 | 53.53 s |
+
+</Measured>
+
+<Callout kind="warn" title="Honest simulator caveats (always state these in interviews!)">
+
+1. **`time-scale 10` timer granularity:** A 10 ms simulated step sleeps ~1 ms wall clock, where Go scheduler jitter slightly inflates small ITL numbers. Use `SCALE=1` for faithful low-rate ITL.
+2. **Continuous ITL p99 (62 ms) > Static ITL p99 (23 ms):** Intentional! In continuous mode `TokenBudget=512` piggybacks prefill chunks onto decode steps (trading a ~40 ms ITL bump for a **2.3× throughput jump** and **600× better TTFT p50 at 10 req/s**!). Tune `-token-budget` to verify.
+3. **No attention-FLOPs term, no real CUDA kernels, single node.** Mechanisms and curve shapes are real; absolute numbers are roofline-model estimates.
+
+</Callout>
+
+---
+
+## Inside the scheduler goroutine
+
+<CodeExcerpt code={engSrc} path="internal/miniserve/engine.go" from="func (e *Engine) Submit(" title="Non-blocking admission control & bounded queue backpressure" />
+
+<CodeExcerpt code={engSrc} path="internal/miniserve/engine.go" from="preempt := func(j *Job)" title="Preemption by recompute when KV pool fills up" />
+
+---
+
+## Run it yourself
+
+```bash
+make test                         # race-detector tests across pkg/ & internal/miniserve
+make serve MODE=continuous        # terminal 1 (Ctrl-C drains gracefully)
+curl -N localhost:8080/v1/completions -d '{"prompt_tokens":200,"max_tokens":20,"stream":true}'
+curl localhost:8080/metrics | grep -E 'queue|running|ttft_seconds_count'
+make loadtest RATE=10             # terminal 2: open-loop Poisson load
+# Goodput mode (new optional flags on cmd/loadgen!):
+./bin/loadgen -rate 10 -time-scale 10 -ttft-slo 0.5 -itl-slo 0.08 -duration 15s -label goodput
+```
+
+## Interview map: every test in `internal/miniserve`
+
+| Behaviour | File | Test |
+|---|---|---|
+| Continuous batching, slot refill | `engine.go` | `TestBatchesConcurrentRequests` |
+| Bounded queue backpressure (429 + `Retry-After`) | `Submit` / `http.go` | `TestBackpressure`, `TestHTTP429` |
+| Client disconnect frees slot & KV | `ctx` checks | `TestCancelFreesSlotAndKV` |
+| KV exhaustion preemption without lost/dup tokens | `preempt` | `TestPreemptionStillDeliversEveryToken` |
+| Reject impossible request up front | `ErrTooLong` | `TestTooLongRejected` |
+| Graceful drain on `SIGTERM` | `Shutdown` | `TestGracefulShutdownDrains` |
+| SSE streaming & Prometheus metrics | `http.go`, `metrics.go` | `TestHTTPStreamAndMetrics` |
+
+## Your 60-second interview pitch (memorize & customize!)
+
+> "I built `miniserve`, a mini LLM inference server in Go with a roofline-driven fake GPU so I could study serving internals deeply without hardware. One scheduler goroutine owns continuous batching, chunked prefill token budgets, paged KV allocation with preemption-by-recompute, bounded-queue 429 backpressure, client-disconnect cancellation, graceful drain, SSE streaming, and Prometheus histograms — all verified under the Go race detector. Using an open-loop Poisson load generator, continuous batching lifted saturation from ~740 to ~1,720 tok/s while slashing TTFT p50 at 10 req/s from 52.7 seconds down to 87 ms. And I can walk through where the roofline model is optimistic."
+
+## Extension menu (pick 2–3 to stand out)
+
+1. **Prefix cache:** Wire `pkg/radix` into `Submit`/admission; export `mini_prefix_hit_ratio`.
+2. **Router + N replicas:** Put `pkg/fleet`'s `LeastTokens` + `PrefixAffinity` Go router in front of 3 `miniserve` processes.
+3. **Priority + fairness:** Add interactive vs batch tenant queues with weighted fair queueing and token buckets.
+4. **Deadline shedding:** Reject at admission when `estimated_queue_wait > request_deadline`.
+5. **Prometheus + Grafana:** Scrape `/metrics` and build a dashboard displaying goodput, KV%, preemptions, and TTFT/ITL.
+
+---
+
+## Interview questions & model answers
+
+<details>
+<summary>Q1. Walk me through the lifecycle of one request in `miniserve` from HTTP arrival to final SSE token.</summary>
+
+HTTP handler parses JSON & validates bounds → calls non-blocking `Submit(ctx, prompt, maxTokens)` which checks draining flag, `ErrTooLong` against total KV blocks, and atomically increments `queued` (returning 429 + `Retry-After` if `> MaxQueue`) → pushes `*Job` to buffered channel `e.in` and signals `e.wake` → single scheduler goroutine drains `e.in`, drops cancelled jobs, admits waiting jobs if slot & KV watermark allow, plans decodes-first + prefill chunks up to `TokenBudget`, sleeps `simDT / timeScale`, emits token events onto `j.Events`, handles preemption if `mem.Append` fails, records TTFT/ITL/E2E histograms, frees KV on completion/cancel, and closes `j.Events` so the HTTP SSE handler flushes and exits cleanly.
+
+</details>
+
+<details>
+<summary>Q2. Why use a single scheduler goroutine owning state instead of a `sync.Mutex` across HTTP handlers?</summary>
+
+Scheduling is inherently a **serial decision** made once per GPU step (~10–50 ms). A single owning goroutine eliminates mutex contention, lock-ordering deadlocks, and data races across block tables, waiting queues, and preemption slices — while HTTP handlers communicate purely over bounded channels and atomic counters (verified under `go test -race`).
+
+</details>
+
+<details>
+<summary>Q3. What happens when a streaming client disconnects mid-generation (e.g., hits Stop)?</summary>
+
+The HTTP handler's `r.Context()` cancels immediately. On the next iteration, the scheduler checks `j.ctx.Err() != nil` for both waiting and running jobs, frees the job's KV blocks immediately, decrements `runningN`, increments `requests_cancelled`, and closes `j.Events` — preventing wasted GPU compute on tokens nobody will ever read!
+
+</details>
+
+<details>
+<summary>Q4. Why does `TestPreemptionStillDeliversEveryToken` assert exact token continuity across preemption?</summary>
+
+When `preempt(victim)` fires, `victim.need` is reset to `victim.Prompt + victim.emitted` and `victim.prefilled` to `0`, while `victim.emitted` is preserved. When re-admitted, the scheduler re-prefills all tokens produced so far *without* emitting duplicate SSE events, then resumes emitting right at `index = victim.emitted`.
+
+</details>
+
+<details>
+<summary>Q5. Why must `e.M.Inc("requests_" + status)` happen BEFORE `close(j.Events)`?</summary>
+
+Happens-before synchronization! A client or test observing the closed `j.Events` channel immediately reads Prometheus counters. Closing first creates a race condition where the client checks metrics before the counter increment is visible.
+
+</details>
+
+<details>
+<summary>Q6. Why is `j.Events` buffered to `maxTokens + 1`?</summary>
+
+So the scheduler goroutine **never blocks** on a slow-reading HTTP client (head-of-line blocking would stall the entire GPU batch for every other user!). In a real system with huge `max_tokens`, you bound the buffer and drop/disconnect slow consumers instead of allocating unbounded RAM.
+
+</details>
+
+<details>
+<summary>Q7. How does `miniserve` handle `SIGTERM` during a rolling Kubernetes deploy?</summary>
+
+`Shutdown(ctx)` sets `draining = true` (new `Submit` calls instantly receive `ErrDraining` → 503/429 so the LB routes elsewhere), polls until `queued == 0 && runningN == 0` (or `ctx` deadline expires), then closes `e.quit` and waits on `e.done` for clean exit.
+
+</details>
+
+<details>
+<summary>Q8. How would you identify from `/metrics` whether `miniserve` is KV-bound vs slot-bound vs compute-bound?</summary>
+
+- **KV-bound:** `kv_used_blocks / KVBlocks ≈ 1.0`, `running < MaxSeqs`, `preemptions > 0`.
+- **Slot-bound:** `running == MaxSeqs`, `kv_used_blocks` well below capacity, `queue_depth > 0`.
+- **Compute-bound (prefill):** `step_seconds` equals the token-budget compute ceiling (`~53 ms` at 512 tok), `ITL p99` pinned near budget ceiling.
+
+</details>

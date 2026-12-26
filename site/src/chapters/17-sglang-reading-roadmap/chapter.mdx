@@ -1,0 +1,141 @@
+import { ReadingRoadmapTracker } from './widgets/ReadingRoadmapTracker'
+
+# SGLang: 6-Week Staged Reading Roadmap
+
+<Prereq>
+
+Do **not** open `scheduler.py` (7,296 lines) at line 1 and read downward. Read by **question**, following one request across narrow slices. Every file path, class name, and unit test below was verified in `~/dev/sglang` (commit **`30e076faf2`**).
+
+</Prereq>
+
+## Interactive mastery tracker
+
+Check off each concrete verification checkpoint as you complete it (saved in `localStorage`). Toggle **Backend-only (No CUDA)** if you want to defer Week 4's kernel/backend interfaces until later.
+
+<ReadingRoadmapTracker />
+
+---
+
+## Week 1 · Request Intake, Tokenization & IPC Loop (No CUDA)
+
+- **Question to answer:** *When `POST /v1/chat/completions` hits port 30000, what objects are created before `Scheduler` ever sees the request — and how do SSE deltas get back?*
+- **Course chapter link:** [Ch 03 · Batching](#/chapter/batching) & [Ch 12 · Capstone miniserve](#/chapter/capstone-miniserve)
+- **Read in this exact order:**
+  1. `python/sglang/srt/entrypoints/http_server.py` (3,378 L) — skim `ORJSONRoute`, `ORJSONRequest`, `ready`, `health_generate`, and `lifespan`.
+  2. `python/sglang/srt/entrypoints/openai/serving_chat.py` (3,957 L) — read `OpenAIServingChat.handle_request` only.
+  3. `python/sglang/srt/entrypoints/engine.py` (2,227 L) — skim `Engine.generate` / `Engine.async_generate` and `init_tokenizer_manager`.
+  4. `python/sglang/srt/managers/io_struct.py` (3,043 L) — read `BaseReq`, `BaseBatchReq`, `SessionParams`, and `msgpack_encode`.
+  5. `python/sglang/srt/managers/tokenizer_manager.py` (4,567 L) — skim `ReqState`, `ServerStatus`, and how ZMQ sockets fan out.
+  6. `python/sglang/srt/managers/detokenizer_manager.py` (510 L) — **read all of it** (`DetokenizerManager`, `trim_matched_stop`).
+- **Paper to read alongside:** Yu et al., *Orca* (OSDI 2022) — focus on the serving loop architecture.
+- **Hands-on exercise (CPU):** Trace one request through `serving_chat.py` → `tokenizer_manager.py` → `io_struct.py` → `detokenizer_manager.py` and draw the exact ZMQ message sequence on paper. Run `python3 test/registered/unit/entrypoints/` checks via `pytest test/registered/unit/entrypoints/ -v` *(not run locally here; verify Python deps first)*.
+- **I understand it when I can:**
+  - Explain why `DetokenizerManager` lives in its own subprocess instead of inside `Scheduler`.
+  - Name the state struct (`ReqState`) that correlates streaming SSE chunks with client connections.
+  - Explain why SGLang uses `msgpack_encode` / JSON instead of `pickle.loads()` on IPC/network inputs.
+  - Compare `TokenizerManager → ZMQ → Scheduler` directly against `miniserve`'s `Submit → chan *Job → loop()`.
+
+---
+
+## Week 2 · Scheduler, Admission Policy & Chunked Prefill (No CUDA)
+
+- **Question to answer:** *How does `Scheduler` choose which waiting requests join the next batch, enforce chunk budgets, hide CPU overhead, and handle memory exhaustion?*
+- **Course chapter link:** [Ch 03 · Batching](#/chapter/batching) & [Ch 06 · Chunked Prefill](#/chapter/chunked-prefill)
+- **Read in this exact order:**
+  1. `python/sglang/srt/managers/schedule_batch.py` (3,695 L) — read `Req`, `ReqKvInfo`, `ScheduleBatch`, and `retract_all`.
+  2. `python/sglang/srt/managers/schedule_policy.py` (2,546 L) — read `CacheAwarePolicy`, `SchedulePolicy.calc_priority`, and `PrefillAdder`.
+  3. `python/sglang/srt/managers/scheduler_components/` — skim `dynamic_chunk_sizer.py`, `batch_result_processor.py`, `request_retirer.py`, `invariant_checker.py`.
+  4. `python/sglang/srt/managers/scheduler.py` (7,296 L) — read **only** `run_event_loop`, `event_loop_normal`, `event_loop_overlap`, `get_next_batch_to_run`, `run_batch`, `process_batch_result`, and `_retract_batches`.
+- **Papers to read alongside:** Agrawal et al., *SARATHI* (arXiv 2308.16369) & *Sarathi-Serve* (OSDI 2024, arXiv 2403.02310).
+- **Hands-on exercise (CPU):** Inspect and run:
+  - `python3 test/registered/unit/managers/test_schedule_policy.py`
+  - `python3 test/registered/unit/managers/test_scheduler_schedule_decision_log.py`
+  - `python3 test/registered/unit/managers/scheduler_components/test_dynamic_chunk_sizer.py`
+  Notice how SGLang uses `maybe_stub_sgl_kernel()` to unit-test scheduler logic with zero GPU! And check `--log-schedule-decisions` and `--shortest-prefill-aging-factor` in `arg_groups/fields/schedule.py`.
+- **I understand it when I can:**
+  - Trace how `event_loop_overlap` pipelines CPU step $t+1$ behind GPU step $t$.
+  - Show where `PrefillAdder` caps chunk tokens (`--chunked-prefill-size` / `--max-prefill-tokens`).
+  - Explain how `--shortest-prefill-aging-factor` prevents starvation under shortest-prefill-first scheduling.
+  - Contrast `retract_all` in SGLang with `preempt` in `internal/miniserve/engine.go`.
+
+---
+
+## Week 3 · MemCache 6-Layer Stack, Allocators & RadixCache (No CUDA logic)
+
+- **Question to answer:** *How does SGLang manage physical KV slots, split and lock prefix tree edges, mirror to host RAM / L3 storage, and prevent TP ranks from disagreeing on free space?*
+- **Course chapter link:** [Ch 04 · PagedAttention](#/chapter/paged-kv) & [Ch 05 · Prefix Caching](#/chapter/prefix-cache)
+- **Read in this exact order:**
+  1. `python/sglang/srt/mem_cache/README.md` (111 L) — **read every word first**; it defines the entire 6-layer architecture and `--enable-unified-memory` rules.
+  2. `python/sglang/srt/mem_cache/base_prefix_cache.py` (953 L) — read `CacheRequestHandle`, `PrefixCacheTrait`, `MatchPrefixParams`, `InsertParams`.
+  3. `python/sglang/srt/mem_cache/radix_cache.py` (839 L) — **read all of it** (`RadixKey`, `TreeNode`, `RadixCache.match_prefix`, `insert`, eviction).
+  4. `python/sglang/srt/mem_cache/allocator/base.py` (432 L) — read `BaseTokenToKVPoolAllocator`, then skim `paged.py` and `token.py`.
+  5. `python/sglang/srt/mem_cache/memory_pool.py` (6,701 L) — read `ReqToTokenPool` (don't read all 6,701 L — skip Mamba/model-specific pools on first pass).
+- **Papers to read alongside:** Kwon et al., *PagedAttention / vLLM* (SOSP 2023, arXiv 2309.06180) and Zheng et al., *SGLang / RadixAttention* (arXiv 2312.07104).
+- **Hands-on exercise (CPU):** Run `python3 test/registered/unit/mem_cache/test_radix_cache_unit.py` and `test_unified_radix_allocation_eviction.py`. Add a quick local mental test (do not edit `~/dev/sglang`) comparing `RadixKey` page alignment vs your `pkg/radix` Go implementation.
+- **I understand it when I can:**
+  - Draw all 6 layers from `allocation.py` down to `storage/` and name which imports are forbidden.
+  - Explain how `RadixCache` avoids evicting a prefix currently locked by an active request.
+  - State the two golden rules of `--enable-unified-memory` (`kv/`): logical free vs physical reuse, and why allocator decisions read logical state only.
+  - Map `--radix-eviction-policy` and `--enable-hierarchical-cache` (L1/L2/L3 HiCache) to exact files.
+
+---
+
+## Week 4 · ModelRunner, ForwardBatch, Attention Backends & Sampling (GPU Boundary)
+
+- **Question to answer:** *How does a CPU-planned `ScheduleBatch` become a GPU `ForwardBatch`, call FlashInfer/FA/quantized linear layers, apply a grammar bitmask, and return sampled token IDs?*
+- **Course chapter link:** [Ch 01 · Roofline](#/chapter/gpu-roofline), [Ch 02 · KV Cache](#/chapter/kv-cache) & [Ch 08 · Quant & Parallel](#/chapter/quantization-parallelism)
+- **Read in this exact order:**
+  1. `python/sglang/srt/managers/tp_worker.py` (809 L) — read `BaseTpWorker` & `TpModelWorker` (`alloc_memory_pool`, `init_cuda_graphs`, `forward_batch_generation`).
+  2. `python/sglang/srt/model_executor/forward_mode.py` (132 L) — read `ForwardMode` & `CaptureHiddenMode`.
+  3. `python/sglang/srt/model_executor/forward_batch_info.py` (2,477 L) — read `ForwardBatch.init_new`.
+  4. `python/sglang/srt/model_executor/model_runner.py` (2,682 L) — skim init & forward orchestration.
+  5. `python/sglang/srt/layers/attention/base_attn_backend.py` (496 L) — read the `AttentionBackend` interface (skip CUDA/Triton kernel bodies unless you want kernel work!).
+  6. `python/sglang/srt/constrained/grammar_manager.py` (343 L) + `base_grammar_backend.py` (512 L) + `srt/layers/sampler.py` (1,063 L).
+- **Papers to read alongside:** Dao et al., *FlashAttention-2* (arXiv 2307.08691), *AWQ* (arXiv 2306.00978), *GPTQ* (arXiv 2210.17323).
+- **Hands-on exercise (CPU):** Read `test/registered/unit/sampling/test_sampling_params.py` and `test/registered/unit/constrained/`. Trace how `SamplingParams.verify()` / `normalize()` feeds `SamplingBatchInfo`.
+- **I understand it when I can:**
+  - Explain what `ForwardMode` distinguishes (extend/prefill vs decode vs target_verify vs idle).
+  - List the hooks an `AttentionBackend` implements without needing to write CUDA kernels.
+  - Explain how `GrammarManager` masks logits asynchronously before `Sampler.forward`.
+  - Locate FP8, FP4, AWQ, and GPTQ schemes inside `srt/layers/quantization/`.
+
+---
+
+## Week 5 · Prefill/Decode Disaggregation & `sgl-router` in Rust (Strongest Fit for Go/Backend!)
+
+- **Question to answer:** *How does a stateless Rust router route across plain and P/D engine buckets using prefix trees and load vectors — and how do P and D engines coordinate KV transfer?*
+- **Course chapter link:** [Ch 09 · Disaggregation & Routing](#/chapter/disaggregation-routing) & [Ch 15 · Router & Autoscaler Design](#/chapter/design-router-autoscaler)
+- **Read in this exact order:**
+  1. `sgl-router/ARCHITECTURE.md` (236 L) — **read every word** (`--chat-routing reorg`, bucket order, load vectors, `cache_aware` balanced formula).
+  2. `sgl-router/README.md` (478 L) — skim endpoints, worker management, and monitoring section.
+  3. `sgl-router/src/policies_reorg/{power_of_two,cache_aware,session_aware,admission,affinity}.rs`.
+  4. `sgl-router/sgl-kv-indexer/proto/kv_indexer.proto` & `src/service.rs`.
+  5. `python/sglang/srt/disaggregation/prefill.py` (2,168 L) — read `PrefillBootstrapQueue` & `SchedulerDisaggregationPrefillMixin`.
+  6. `python/sglang/srt/disaggregation/decode.py` (4,597 L) — read `DecodeReqToTokenPool` & `alloc_for_decode_prealloc`.
+- **Papers to read alongside:** *DistServe* (OSDI 2024, arXiv 2401.09670), *Splitwise* (arXiv 2311.18677), *Mooncake* (arXiv 2407.00079).
+- **Hands-on exercise (CPU, Rust):** Inspect `sgl-router/benches/policy_select.rs` and `benches/tree_lookup.rs`, plus `sgl-router/sgl-kv-indexer/tests/grpc_contract.rs`. *(If Rust toolchain is installed, `cargo test` runs pure CPU — unverified in this repo session.)*
+- **I understand it when I can:**
+  - Compare `cache_aware` balanced mode (`load(A) > load_factor * load(B) && load(A) - load(B) > load_gap`) against `pkg/fleet`'s `PickPrefixAware`.
+  - Contrast the P/D load-ranking vectors (prefill queue time + uncached tokens vs decode running/waiting + KV usage).
+  - Explain how `sgl-router` stays stateless across replicas (peer bootstrap + optional external `sgl-kv-indexer`).
+  - Trace a request through `PrefillBootstrapQueue` → KV transfer → `DecodeReqToTokenPool`.
+
+---
+
+## Week 6 · Observability, ServerArgs, Speculative, LoRA & EPLB (First-PR Launchpad)
+
+- **Question to answer:** *How does SGLang expose production metrics, validate hundreds of CLI flags, and plug in speculative decoding, LoRA, and MoE expert load balancing?*
+- **Course chapter link:** [Ch 07 · Speculative](#/chapter/speculative), [Ch 08 · MoE/EP](#/chapter/quantization-parallelism) & [Ch 10 · Observability](#/chapter/observability-evals-failures)
+- **Read in this exact order:**
+  1. `python/sglang/srt/observability/scheduler_stage_metrics.py` (197 L) — short, crystal clear!
+  2. `python/sglang/srt/observability/metrics_collector.py` (3,145 L) — skim `SchedulerStats`, `DPBalanceStats`, `QueueCount`, histogram configs.
+  3. `python/sglang/srt/server_args.py` (988 L) + `arg_groups/fields/observability.py` & `arg_groups/fields/schedule.py`.
+  4. `python/sglang/srt/speculative/base_spec_worker.py` (438 L) — read `BaseSpecWorker` & `EagleDraftWorkerBase`.
+  5. Skim `python/sglang/srt/eplb/eplb_manager.py` and `python/sglang/srt/lora/lora_manager.py`.
+- **Papers to read alongside:** Leviathan et al. (arXiv 2211.17192), *EAGLE* (arXiv 2401.15077), Google SRE Book (SLOs & burn rates).
+- **Hands-on exercise (CPU):** Run `python3 test/registered/unit/observability/test_scheduler_stage_metrics.py` and read `docs/docs/advanced_features/server_arguments_undocumented.txt` (89 lines — **real starter PR targets!**). Move right into [Chapter 18 · Contribution Playbook](#/chapter/sglang-contributing).
+- **I understand it when I can:**
+  - Explain how `DPBalanceStats` measures token & attention-pair imbalance across DP ranks.
+  - Find where any CLI flag is declared (`arg_groups/fields/*.py`), validated (`arg_groups/*_hook.py`), and documented (`server_arguments.mdx`).
+  - Explain how `BaseSpecWorker` wraps target & draft workers cleanly.
+  - Select and scope your first upstream PR from Chapter 18!

@@ -1,0 +1,88 @@
+import { StackRuntimeVisualizer } from './widgets/StackRuntimeVisualizer'
+
+# SGLang Prereqs 3: Python IPC, PyTorch, Triton & Rust
+
+<Prereq>
+
+Tailored specifically for a **Go / Java backend engineer** reading SGLang for the first time. Zero fluff — only the exact idioms actually used in `~/dev/sglang` (commit **`30e076faf2`**).
+
+</Prereq>
+
+## 18. Python process architecture, `asyncio`, `multiprocessing` & ZMQ IPC
+
+### Go / Java → Python mental translation table
+
+| Go / Java concept | Python / SGLang equivalent | Why SGLang uses it |
+|---|---|---|
+| Goroutines on M:N scheduler | **`asyncio`** (`async def` / `await`) | Single-threaded cooperative I/O in `http_server.py` + `TokenizerManager` (great for thousands of idle SSE streams!) |
+| Parallel OS threads dodging GC/locks | **`multiprocessing`** subprocesses | Python's **GIL** prevents true multi-core CPU parallelism inside one process — so `TokenizerManager`, `Scheduler`, and `DetokenizerManager` run in **separate OS processes**! |
+| Typed Go channel (`chan *Job`) | **ZeroMQ (`zmq.PUSH` / `zmq.PULL`)** | Lock-free inter-process byte pipes using `ipc://` Unix domain sockets (`msgpack`-serialized structs from `io_struct.py`) |
+| Non-blocking `select { case x := <-ch: default: }` | `sock_recv(sock, zmq.NOBLOCK)` | Scheduler drains arriving requests every iteration **without blocking** the GPU loop! |
+
+### Worked latency example: why ZMQ wins over GIL contention
+- Serializing a small request struct with `msgpack` over `ipc://` Unix socket: **~20–60 µs** (0.5% of a 10 ms decode step!).
+- Sharing one Python process between HTTP JSON parsing, detokenization, and `Scheduler`: GIL contention causes **1–5 ms unpredictable pauses** on every step (10–50% throughput loss!).
+
+### Verified ZMQ topology in `~/dev/sglang`
+- `python/sglang/srt/managers/scheduler_components/ipc_channels.py`: `SchedulerIpcChannels.create` opens:
+  - `recv_from_tokenizer`: **`zmq.PULL`** on `port_args.scheduler_input_ipc_name`
+  - `send_to_tokenizer`: **`zmq.PUSH`** on `port_args.tokenizer_ipc_name`
+  - `send_to_detokenizer`: **`zmq.PUSH`** on `port_args.detokenizer_ipc_name`
+  - `send_metrics_from_scheduler`: **`zmq.PUSH`** on `port_args.metrics_ipc_name`
+- `python/sglang/srt/managers/scheduler_components/request_receiver.py`: `SchedulerRequestReceiver._pull_raw_reqs` drains pending messages with `zmq.NOBLOCK` and catches `zmq.ZMQError` when empty!
+
+---
+
+## 19. PyTorch basics (strictly as used in SGLang)
+
+You don't need autograd or training math — only **5 runtime concepts**:
+
+1. **Tensor, shape & `dtype`:** An N-dimensional array with fixed `dtype` (`torch.bfloat16`, `torch.float8_e4m3fn`, `torch.int32`). Example: hidden states `[num_tokens, 4096]`, KV pool `[num_blocks, page_size, kv_heads, head_dim]`.
+2. **Contiguous vs view:** `.view()` / slicing reuses memory with zero copy (fast!), but changing layout strides requires `.contiguous()` (triggers a real HBM copy kernel!).
+3. **Async execution (`device="cuda"`):** Calling `y = x @ w` on CPU **returns immediately** after *enqueueing* work onto a GPU **CUDA stream** — Python keeps running while the GPU crunches!
+4. **The `.item()` / `.cpu()` trap (CPU↔GPU sync):** Reading a single scalar back to Python (`if loss.item() > 0:` or `int(idx.cpu())`) forces the CPU to **WAIT until EVERY prior kernel in the stream finishes!** Never put `.item()` inside a model `forward()` or tight scheduler loop!
+5. **`torch.compile`:** Traces Python model code into fused Inductor Triton/C++ kernels (cutting kernel launch overhead and HBM round-trips). In SGLang: `python/sglang/srt/compilation/` (`compile.py`, `torch_compile_decoration.py`, `cuda_piecewise_backend.py`, `inductor_pass.py`).
+
+<StackRuntimeVisualizer />
+
+---
+
+## 20. Read-only Triton / CUDA kernel primer
+
+You do **not** have to write GPU kernels to understand what `srt/layers/` calls. Just learn **5 vocabulary words**:
+
+| Term | Plain-language meaning |
+|---|---|
+| **HBM vs SRAM** | HBM = huge slow GPU RAM (80 GB, ~2–3 TB/s). SRAM = tiny ultra-fast on-chip scratchpad inside each SM (tens of KB–256 KB per SM, orders of magnitude faster). |
+| **Grid & Program (`tl.program_id`)** | Total parallel work launched. In Triton, `pid = tl.program_id(0)` is like a goroutine ID picking which chunk (`offsets`) of the tensor this instance processes. |
+| **Warp (32 threads)** | Smallest CUDA hardware execution unit; 32 threads run the same instruction in lockstep (**SIMT**). Branches that diverge inside a warp serialize. |
+| **Coalesced load** | Neighboring threads read **contiguous memory addresses** in one wide HBM transaction (why `page_size=16` beats `page_size=1`!). |
+| **Masking (`mask=offsets < n`)** | Bounds check disabling out-of-range lanes on the final partial tile. |
+
+- **Worked example:** Process $N = 100{,}000$ elements with tile size `BLOCK = 256` → Triton launches $\lceil 100{,}000 / 256 \rceil = \mathbf{391}$ parallel program instances (`pid = 0..390`). Instance `390` covers `[99840..100095]` and masks out indices `>= 100000`.
+- **Inspect real SGLang `@triton.jit` kernels** (read-only — flip to the **Read-Only Triton Kernel** tab above first!):
+  - `python/sglang/srt/layers/attention/dsa/kpool_fp8_index.py`
+  - `python/sglang/srt/layers/attention/dsa/dsa_dcp_sharded.py`
+
+---
+
+## 21. Just-enough Rust for reading `sgl-router`
+
+Because you already know Go & Java, Rust in `sgl-router/` maps cleanly onto familiar primitives:
+
+| Rust idiom in `sgl-router` | Go / Java equivalent | Meaning |
+|---|---|---|
+| `Arc<Worker>` | Pointer passed across goroutines (atomic ref-count) | Thread-safe shared ownership with zero GC pauses |
+| `Mutex<T>` / `RwLock<T>` | `sync.Mutex` / `sync.RWMutex` | Wraps *the protected data itself* so compiler forbids unlocked access! |
+| `OnceCell<T>` | `sync.Once` + cached value | Compute prefix lookup once per request, reuse across policy checks |
+| `Option<T>` / `Result<T, E>` + `?` | `(T, bool)` / `(T, error)` + `if err != nil { return err }` | Explicit nullability & error propagation |
+| `pub trait Policy: Send + Sync + Debug` | Go `interface` safe for concurrent goroutines | `Send + Sync` guarantees safe sharing across Tokio worker threads |
+| `tokio` + `axum` + `tonic` + `zeromq` | Go runtime + `net/http` (HTTP/2) + `grpc-go` + ZMQ | Async reactor stack powering `sgl-router` and `sgl-kv-indexer` |
+
+### Verified Rust files in `~/dev/sglang/sgl-router/`
+- `sgl-router/Cargo.toml` — explicitly declares `tokio = "1.42"`, `axum = "0.8"` (with `http2`), `tonic = "0.14.6"`, `zeromq = "0.6"`, `hyper-util = "0.1"`.
+- `sgl-router/src/policies_reorg/mod.rs:94` — `pub trait Policy: Send + Sync + Debug`.
+- `sgl-router/src/policies_reorg/admission.rs:60` — `pub trait EngineAdmission: Send + Sync + Debug`.
+- `sgl-router/src/policies_reorg/cache_aware.rs` — uses `Arc<OnceCell<Signal>>`, `Arc<dyn PrefixIndex>`, `Arc<EngineReportedLoadTable>`, `Mutex<Vec<...>>`.
+
+Ready to walk every directory & real function call? Open the [File-by-File Reading Guide](#/chapter/sglang-file-guide) →

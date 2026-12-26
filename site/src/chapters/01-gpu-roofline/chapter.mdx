@@ -1,0 +1,289 @@
+import modelSrc from '@repo/pkg/model/model.go?raw'
+import { RooflineExplorer } from './widgets/RooflineExplorer'
+
+# GPU Basics and the Roofline Model
+
+<Prereq>
+
+No GPU, CUDA, or ML training background required. If you understand L1/RAM/disk latency hierarchies, CPU throughput vs memory bandwidth, and back-of-the-envelope capacity math, you already have every intuition you need for LLM inference physics.
+
+</Prereq>
+
+## The question first
+
+Suppose a single NVIDIA A100-80GB runs an 8-billion-parameter model (Llama-3-8B-like shape, FP16 weights) and generates **96 tokens/second** for one user.
+
+Now **64 users** send requests to that exact same GPU simultaneously.
+
+<Predict
+  id="ch01-batch64"
+  question="When 64 users share that A100 GPU, roughly how fast does EACH user receive tokens?"
+  options={[
+    '~1.5 tokens/s (1/64 of single-user speed)',
+    '~12 tokens/s (1/8 of single-user speed)',
+    '~64 tokens/s (~2/3 of single-user speed)',
+    '~96 tokens/s (zero slowdown at all)',
+  ]}
+>
+
+**~64 tokens/s — roughly two-thirds of single-user speed, NOT 1/64!** Meanwhile aggregate throughput jumps from **96 tok/s to 4,109 tok/s (a 42.8× gain)** on the exact same GPU.
+
+Why? Because at batch 1, an autoregressive decode step spends nearly 100% of its time waiting for **16 GB of model weights** to stream from HBM memory to the GPU cores, leaving the tensor cores ~99% idle. When 64 users share a step, the GPU reads those 16 GB of weights **once** and multiplies them against all 64 users' vectors at once. The slight drop from 96 → 64 tok/s/user comes from reading each user's KV cache (Chapter 02), not from compute running out.
+
+</Predict>
+
+## Backend intuition: why a GPU is like a disk-bound database
+
+Imagine a Go microservice that reads a **16 GB immutable lookup table** from SSD on every HTTP request just to inspect **one key** and return one byte. If one user calls it, the CPU finishes its hash lookup in microseconds while SSD I/O takes **10 ms**. Now suppose 64 users arrive together and you fuse them into a single sequential scan of the 16 GB table:
+
+- Total I/O time is still **~10 ms** (plus tiny per-user state).
+- CPU utilization rises from **1%** to **60%**, still well below 100%.
+- Throughput leaps from **100 req/s** to **~4,000 req/s** at almost the same latency.
+
+That is literally LLM **decode** on a GPU. The "immutable 16 GB table" is the model's weights. The "slow SSD" is **HBM (High Bandwidth Memory)**. Even though HBM moves terabytes per second, the GPU's matrix engines compute hundreds of trillions of floating-point operations per second — so HBM is still vastly slower than the math units whenever each weight is touched only once per token.
+
+Every single optimization in Chapters 03 through 09 exists to either:
+1. **Amortize** weight reads across more tokens (continuous batching, chunked prefill, speculative decoding),
+2. **Shrink** the bytes moved per step (KV cache GQA/FP8, weight quantization), or
+3. **Avoid** repeating work altogether (prefix caching, P/D disaggregation).
+
+---
+
+## Full theory: arithmetic intensity, roofline, and ridge point
+
+### 1. The two ceilings of an accelerator
+
+The **Roofline model** (Williams, Waterman, Patterson, CACM 2009) models any kernel on a processor with two hardware ceilings:
+
+- **Peak compute ($P_{\text{peak}}$):** FLOP/s the matrix units can execute.
+- **Peak memory bandwidth ($B_{\text{peak}}$):** bytes/s that can travel between HBM and on-chip SRAM/registers.
+
+Real kernels never reach 100% of datasheet peaks. We multiply them by empirical efficiency factors $\eta_c$ (often called **MFU**, Model FLOPs Utilization, ~0.4–0.6) and $\eta_m$ (bandwidth utilization, ~0.7–0.85), plus a fixed per-step launch/scheduling overhead $t_{\text{ovh}}$ (kernel launches, sampling, Python/C++ dispatch, typically ~0.5 ms or less with CUDA Graphs):
+
+$$T_{\text{compute}} = \frac{F}{P_{\text{peak}} \cdot \eta_c}, \qquad T_{\text{mem}} = \frac{D}{B_{\text{peak}} \cdot \eta_m}$$
+
+$$T_{\text{step}} \approx \max\!\bigl(T_{\text{compute}},\; T_{\text{mem}}\bigr) + t_{\text{ovh}}$$
+
+where $F$ is total FLOPs and $D$ is total bytes transferred from HBM.
+
+### 2. Arithmetic intensity and the ridge point
+
+Define **arithmetic intensity** $I$ as FLOPs performed per byte moved from HBM:
+
+$$I = \frac{F}{D} \quad \left[\frac{\text{FLOP}}{\text{byte}}\right]$$
+
+The **ridge point** $I^*$ is the crossover where compute time equals memory transfer time:
+
+$$I^* = \frac{P_{\text{peak}} \cdot \eta_c}{B_{\text{peak}} \cdot \eta_m}$$
+
+- If $I < I^*$: the kernel is **memory-bound** (bandwidth ceiling governs latency).
+- If $I > I^*$: the kernel is **compute-bound** (tensor cores govern latency).
+
+Let's plug in the approximate public datasheet figures from `pkg/model/model.go` (always verify exact SKU numbers before quoting in an interview):
+
+| GPU (approx. datasheet) | Peak FP16 dense FLOP/s | HBM Bandwidth | HBM Capacity | Raw ridge $P/B$ | Effective ridge ($\eta_c=0.5, \eta_m=0.8$) |
+|---|---:|---:|---:|---:|---:|
+| **A100-80GB SXM** | 312 TFLOP/s | 2.039 TB/s | 80 GB | 153 FLOP/B | **96 FLOP/B** |
+| **H100-SXM** | 989 TFLOP/s | 3.35 TB/s | 80 GB | 295 FLOP/B | **185 FLOP/B** |
+
+<Callout kind="why" title="Why H100 isn't 3× faster at batch-1 decode">
+
+H100 has **3.17×** the dense FP16 FLOP/s of A100 (989 vs 312 TFLOP/s), yet only **1.64×** the HBM bandwidth (3.35 vs 2.039 TB/s). Because batch-1 decode is memory-bound, H100 is roughly **~1.6×** faster for single-user decode (153 tok/s vs 96 tok/s), NOT 3.17×! Where H100 shines 3× brighter is **prefill** and **very large compute-bound batches** (and FP8 tensor cores).
+
+</Callout>
+
+### 3. Worked derivation: why decode intensity ≈ batch size
+
+For a decoder-only transformer with $P$ parameters in FP16/BF16 ($b_w = 2$ bytes/parameter):
+
+- **Weight bytes:** $W = P \cdot b_w$
+- **FLOPs per token** (ignoring the quadratic attention score term, which dominates only at very long contexts): every matrix multiply does 1 multiply + 1 add = **2 FLOPs per parameter per token**:
+
+$$F_{\text{step}}(N_{\text{new}}) \approx 2 \cdot P \cdot N_{\text{new}}$$
+
+- **Bytes read per step** (weights read once + KV cache read for all active context tokens $N_{\text{ctx}}$):
+
+$$D_{\text{step}} \approx P \cdot b_w + N_{\text{ctx}} \cdot \text{KV}_{\text{tok}}$$
+
+For **batch-1 decode** ($N_{\text{new}} = 1$, ignoring KV for a moment):
+
+$$I_{\text{decode}}(B=1) = \frac{2P}{P \cdot 2} = \mathbf{1.0\;\text{FLOP/byte}}$$
+
+With FP16 weights, arithmetic intensity is **literally $B$ FLOP/byte** (ignoring KV reads):
+- At $B = 1$: $I = 1$ FLOP/byte vs ridge 96 → **~1% compute utilization!**
+- At $B = 16$: $I = 16$ FLOP/byte → still memory-bound!
+- At $B = 96$ on A100 (or $B = 185$ on H100): compute finally catches up to reading the weights.
+
+#### Worked example: Llama-3-8B-like on A100-80GB
+
+Parameters $P = 8 \times 10^9$, FP16 ($b_w = 2$ B), KV = 128 KiB/token (derived in Chapter 02), $\eta_c = 0.5$, $\eta_m = 0.8$, $t_{\text{ovh}} = 0.5$ ms:
+
+1. **Weight read time:**
+   $$T_w = \frac{16 \times 10^9\;\text{B}}{2.039 \times 10^{12} \times 0.8\;\text{B/s}} = \mathbf{9.81\;\text{ms}}$$
+2. **Decode at $B = 1$, 1k context:**
+   - KV read: $1024 \times 131{,}072 = 134\;\text{MB} \implies 0.08\;\text{ms}$
+   - Compute: $16 \times 10^9 / (156 \times 10^{12}) = 0.10\;\text{ms}$
+   - Total: $\max(0.10,\; 9.81 + 0.08) + 0.5 = \mathbf{10.39\;\text{ms}} \implies \mathbf{96.2\;\text{tok/s}}$
+3. **Decode at $B = 64$, 1k context:**
+   - KV read: $64 \times 134\;\text{MB} = 8.59\;\text{GB} \implies 5.27\;\text{ms}$
+   - Compute: $64 \times 0.10\;\text{ms} = 6.56\;\text{ms}$
+   - Total: $\max(6.56,\; 9.81 + 5.27) + 0.5 = \mathbf{15.57\;\text{ms}}$
+   - Per user: $1 / 0.01557 = \mathbf{64.2\;\text{tok/s}}$ · Total: $64 / 0.01557 = \mathbf{4{,}109\;\text{tok/s}}$
+4. **Prefill of one 2,048-token prompt ($N_{\text{new}} = 2048$, $N_{\text{ctx}} = 0$):**
+   - Compute: $2048 \times 16 \times 10^9 / (156 \times 10^{12}) = \mathbf{210.1\;\text{ms}}$
+   - Total: $210.1 + 0.5 = \mathbf{210.6\;\text{ms}}$ (**compute-bound!**)
+
+Notice that at $B = 64$, **KV cache bandwidth (5.27 ms)** is already more than half as big as **weight bandwidth (9.81 ms)**! At long contexts (32k+), KV reads overtake the weights entirely.
+
+### 4. Where HBM memory goes
+
+Every serving engineer must account for four buckets inside GPU HBM (80 GB on A100/H100):
+1. **Model weights:** fixed ($P \cdot b_w$). 8B FP16 = 16 GB; 70B FP16 = 140 GB (doesn't fit on 1 GPU!).
+2. **CUDA context, graphs & activation workspace:** roughly 5–15% reserved (`gpu_memory_utilization` defaults to ~0.9 in vLLM — verify exact version).
+3. **KV cache pool:** everything left over. Sets **max concurrent tokens/sequences**.
+4. **Fragmentation overhead:** minimized to near-zero by PagedAttention (Chapter 04).
+
+---
+
+## Interactive explorer: roofline & batch sweep
+
+Try these three experiments in the widget below:
+1. Switch **Phase** from `Decode` ($B=16$) to `Prefill` (512 tok) — watch the dot jump from the left bandwidth slope onto the flat compute ceiling.
+2. Switch **GPU** from `A100-80GB` to `H100-SXM` while in `Decode` ($B=1$) — step time improves ~1.6× (bandwidth ratio), whereas in `Prefill` (2048 tok) it improves ~3.1× (FLOPs ratio).
+3. Switch **Model** to `Llama-70B` in `FP16` — `Single-GPU fit` flips to **OOM** (140 GB > 80 GB). Then change **Weight dtype** to `FP8` or `INT4` to watch it fit!
+
+<RooflineExplorer />
+
+---
+
+## How real systems deal with roofline physics
+
+<Callout kind="real" title="FlashAttention, CUDA Graphs & Precision">
+
+- **FlashAttention / FlashAttention-2 / -3 (arXiv 2205.14135, 2307.08691):** Standard attention materializes the huge $N \times N$ score matrix in HBM and reads it back for softmax. FlashAttention tiles Q/K/V into fast on-chip SRAM using an online softmax trick so the $N \times N$ matrix never touches HBM. Same FLOPs, dramatically fewer memory bytes — pure roofline engineering.
+- **CUDA Graphs (vLLM, SGLang, TensorRT-LLM):** Eliminates CPU kernel-launch overhead ($t_{\text{ovh}}$) by capturing a static GPU command graph for common batch sizes (e.g., 1, 2, 4, 8, 16, ... up to 512) and replaying it with one launch. Crucial when decode steps take only 6–15 ms.
+- **Weight quantization (AWQ/GPTQ/FP8):** Cutting $b_w$ from 2 bytes to 0.5 bytes cuts weight-read time by **4×** at low batch — shifting the ridge point right and freeing tens of GB for KV cache (Chapter 08).
+- **Important limitation of our simple model:** `pkg/model` ignores the $O(N^2)$ attention FLOPs term ($4 \cdot L \cdot N_{\text{new}} \cdot N_{\text{ctx}} \cdot d_{\text{model}}$) which starts competing with MLP/projection FLOPs once context length exceeds tens of thousands of tokens.
+
+</Callout>
+
+---
+
+## Failure modes & production gotchas
+
+<Callout kind="break" title="What surprises engineers in production">
+
+1. **Sizing GPUs off peak TFLOP/s for a low-concurrency chat app:** Your vendor says H100 is "3× faster than A100." For 5 concurrent users at 2k context, you are memory-bandwidth-bound and only see ~1.6× speed per dollar.
+2. **Ignoring launch overhead & Python GIL stalls:** At small models (1B–3B) or fast TP=8 setups where a step is ~2 ms, CPU scheduling + Python overhead can equal 50% of the step time if CUDA Graphs are disabled.
+3. **Forgetting KV read time at long context:** At 128k context on Llama-8B (16 GiB KV for a single user!), one user's KV cache is as large as the entire model weights. Even batch=1 slows down by ~2×.
+4. **Assuming linear batching past the ridge point:** Once batch size crosses the ridge (or KV saturates HBM), adding more concurrent users increases latency *linearly* without adding aggregate tokens/s.
+
+</Callout>
+
+---
+
+## Papers to read & what to take away
+
+- **Williams, Waterman, Patterson — *Roofline: An Insightful Visual Performance Model for Multicore Architectures* (CACM 2009):** The two-ceiling diagram and ridge point definition. Always ask "am I left or right of the ridge?"
+- **Pope et al. — *Efficiently Scaling Transformer Inference* (arXiv 2211.05102):** Analytic latency/cost model for serving massive models (PaLM 540B) across TP/PP topologies. Note how memory bandwidth vs FLOPs dictates the optimal batch size and parallelism layout.
+- **Dao et al. — *FlashAttention* (arXiv 2205.14135) and *FlashAttention-2* (arXiv 2307.08691):** One-sentence takeaway: IO-aware tiling keeps attention intermediates inside SRAM so HBM traffic drops from $O(N^2)$ to $O(N)$.
+- **Horace He — *Making Deep Learning Go Brrrr From First Principles* (blog):** The clearest mental model ever written separating compute-bound, bandwidth-bound, and overhead-bound regimes.
+
+---
+
+## Lab walkthrough: real measured output
+
+Run `make lab CH=01` to print the deterministic tables from `pkg/model`. Here is the exact output captured from this repo:
+
+<Measured source="make lab CH=01 (llama3-8b-like on A100-80GB, 1k ctx/seq)">
+
+| batch | step ms | total tok/s | tok/s/seq | bound |
+|---:|---:|---:|---:|---|
+| 1 | 10.39 | 96 | 96.2 | memory |
+| 4 | 10.64 | 376 | 94.0 | memory |
+| 16 | 11.63 | 1,376 | 86.0 | memory |
+| 64 | 15.57 | 4,109 | 64.2 | memory |
+| 128 | 20.84 | 6,142 | 48.0 | memory |
+| 256 | 31.37 | 8,160 | 31.9 | memory |
+
+</Measured>
+
+Prefill of one 2,048-token prompt takes **210.6 ms** (compute-bound); 8,192 tokens takes **840.7 ms** — linear scaling with prompt length. On H100-SXM, batch-1 decode drops to **6.52 ms (153.4 tok/s)** and 2,048-token prefill drops to **66.8 ms** (3.15× faster!).
+
+<CodeExcerpt code={modelSrc} path="pkg/model/model.go" from="func StepTime(" title="The roofline step-time model" />
+
+---
+
+## Build it yourself
+
+Chapter 01 has an extension exercise: open <Source path="pkg/model/model.go" /> and add a `TensorParallel(n int)` variant of `StepTime` where weights, KV, and FLOPs are divided by `n`, plus `2 * Layers` ring all-reduces of `NewTokens * hiddenDim * 2` bytes over NVLink vs PCIe. Find the batch size where 8-way TP over PCIe becomes slower than a single GPU. (Compare your solution against `pkg/parallel/parallel.go` in Chapter 08!)
+
+---
+
+## Interview questions & model answers
+
+<details>
+<summary>Q1. Why is LLM decode memory-bound while prefill is compute-bound?</summary>
+
+During **decode**, each sequence contributes exactly 1 new token per step. To compute that token's logits, the GPU must stream **all model weights** from HBM (e.g., 16 GB for 8B FP16) plus that sequence's KV cache. With 2 FLOPs/param and 2 bytes/param in FP16, arithmetic intensity at batch 1 is ~1 FLOP/byte — roughly 100×–200× below the ridge point of an A100 (~96 effective) or H100 (~185 effective). During **prefill**, thousands of prompt tokens hit the same weight matrix simultaneously (intensity = thousands of FLOP/byte), saturating tensor cores and putting the step firmly on the compute ceiling.
+
+</details>
+
+<details>
+<summary>Q2. Explain the roofline ridge point and why it matters for capacity planning.</summary>
+
+The ridge point is $I^* = P_{\text{eff}} / B_{\text{eff}}$ (FLOPs per byte). For FP16 weights, arithmetic intensity in decode roughly equals batch size $B$ (ignoring KV). So the ridge point directly estimates the **batch size where decode stops getting "free" throughput**: ~96 tokens/step on A100 and ~185 on H100 under typical efficiencies (0.5 compute, 0.8 memory). Below the ridge, add more users to drive down $/token; above the ridge, every added user directly slows down ITL for everyone.
+
+</details>
+
+<details>
+<summary>Q3. How do H100 and A100 compare for LLM serving workloads?</summary>
+
+Using approximate datasheet peaks: H100-SXM delivers ~989 TFLOP/s dense FP16 (vs ~312 on A100, **3.17×**) and ~3.35 TB/s HBM3 (vs ~2.04 TB/s HBM2e, **1.64×**). Therefore:
+- For **low-batch decode** (latency-sensitive chat), H100 gives **~1.6×** speedup (bandwidth-limited).
+- For **prefill** or **very large offline batches**, H100 gives **~3×** speedup (compute-limited) and even more if using native FP8 Tensor Cores.
+Verify exact SKU specs and cloud pricing before claiming cost-per-token wins.
+
+</details>
+
+<details>
+<summary>Q4. Why does doubling batch size from 1 to 2 NOT double decode latency?</summary>
+
+Because the dominant cost at small batch is streaming the immutable weight matrices (~9.81 ms for 8B FP16 on A100). Both tokens share the exact same weight read. Only the small per-sequence KV read (~0.08 ms at 1k context) and idle compute increase. As measured in `make lab CH=01`, batch 1 is 10.39 ms and batch 2 is 10.47 ms — a **0.8%** latency increase for **100%** more throughput.
+
+</details>
+
+<details>
+<summary>Q5. What is MFU (Model FLOPs Utilization), and what causes it to fall below 100%?</summary>
+
+MFU is achieved useful FLOPs divided by hardware peak FLOP/s. During inference, decode MFU is often under 5–20% strictly due to being memory-bound; even in compute-bound prefill, MFU is typically ~40–60% because of non-matmul ops (RMSNorm, RoPE, softmax, residual adds), wave quantization / tile misalignment, HBM/SRAM stalls, communication bubbles (TP all-reduces), and CPU launch overhead.
+
+</details>
+
+<details>
+<summary>Q6. Where does every gigabyte of GPU HBM go during inference serving?</summary>
+
+Four buckets: (1) **Model weights** ($P \cdot b_w$, fixed), (2) **CUDA runtime, CUDA Graphs, and activation workspace** (typically 5–15% reserved), (3) **KV cache pool** (all remaining HBM — sets max concurrency), and (4) **fragmentation waste** (kept small via PagedAttention). Never quote a model as "fitting" just because weights &lt; 80 GB — you must leave headroom for KV cache and activations!
+
+</details>
+
+<details>
+<summary>Q7. Why does FlashAttention speed up serving if it doesn't reduce FLOPs?</summary>
+
+Attention is memory-IO-bound at long sequence lengths because naive implementations write the entire $N \times N$ score matrix ($Q K^T$) to HBM, read it back for softmax, write probabilities back, and read them again to multiply by $V$. FlashAttention keeps tiles in fast on-chip SRAM using an exact online softmax rescaling identity. Reducing HBM traffic shifts attention dramatically up the roofline slope — cutting latency and peak memory so bigger batches fit.
+
+</details>
+
+<details>
+<summary>Q8. When does our simple roofline model (`2*P*N` FLOPs) break down?</summary>
+
+Three major places: (1) **Very long context** (32k–128k+), where quadratic attention score FLOPs ($4 L N_{\text{new}} N_{\text{ctx}} d$) become comparable to linear projection FLOPs; (2) **Multi-GPU setups**, where NVLink/PCIe/RDMA collective latency and bandwidth add a third ceiling; and (3) **Tiny models / tiny batches**, where fixed CPU dispatch, kernel-launch latency, and sampling dominate over HBM transfer time.
+
+</details>
+
+<details>
+<summary>Q9. Suppose a product team wants TTFT under 200 ms for 4k-token prompts on Llama-8B. Can one A100 do it?</summary>
+
+Let's check the math right now! Prefill of 4,096 tokens on 8B FP16 requires $2 \times 8 \times 10^9 \times 4096 \approx 65.5\;\text{TFLOPs}$. At 50% MFU on A100 (156 TFLOP/s effective), pure compute is $65.5 / 156 \approx \mathbf{420\;\text{ms}}$ — over 2× above the 200 ms SLO before even counting queueing! Options: move to **H100** (~133 ms effective FP16 prefill), use **FP8 compute** (on H100), **prefix caching** if prompts share templates, or **tensor parallelism** (TP=2/4).
+
+</details>

@@ -1,0 +1,142 @@
+import { AttentionKVCompare } from './widgets/AttentionKVCompare'
+
+# SGLang Prereqs 1: Transformer, KV, Attention & Scheduling
+
+<Prereq>
+
+Self-contained prerequisites for reading SGLang's **scheduler**, **memory cache**, and **attention** layers. Every concept includes: plain-language intuition, precise definition, worked numbers, and verified file/symbol locations inside `~/dev/sglang` (commit **`30e076faf2`**).
+
+</Prereq>
+
+## 1. Transformer inference end-to-end
+
+- **Intuition:** Think of a pipeline of 32 identical stateless-except-KV transformation stages. Each token ID enters as a vector, repeatedly pulls context from earlier tokens (**Attention**), runs a per-token nonlinear rewrite (**MLP**), and finally votes on the next token ID across the entire vocabulary (**LM Head + Sampling**).
+- **Precise pipeline:**
+  1. **Embedding:** look up row `tok_id` in table $E \in \mathbb{R}^{V \times d}$ → vector $x \in \mathbb{R}^{d}$.
+  2. **Repeat $L$ layers:**
+     - `h = RMSNorm(x)`
+     - **Self-Attention:** project $Q, K, V$; apply RoPE (position rotation) to $Q, K$; append $(K, V)$ to KV cache; attend causally $\text{softmax}(QK^T/\sqrt{d_h})V$; project output; residual add `x += attn_out`.
+     - `h = RMSNorm(x)`
+     - **MLP (SwiGLU):** `down(silu(gate(h)) * up(h))`; residual add `x += mlp_out`.
+  3. **Final RMSNorm + LM head:** multiply last token's $x$ by $W_{\text{out}} \in \mathbb{R}^{d \times V}$ → logits $z \in \mathbb{R}^V$.
+  4. **Sampling:** temperature / top-k / top-p / grammar mask → next token ID.
+- **Worked example (Llama-3-8B-like shape: $d=4096, L=32, V=128{,}256$):**
+  - Input token `42` → `[1, 4096]` FP16 vector (**8 KiB**).
+  - Passes through **32** `LlamaDecoderLayer` blocks (each reading ~0.48 GB of weights!).
+  - LM head maps `[1, 4096] → [1, 128256]` logits (**256 KiB** FP16).
+  - `Sampler` picks 1 integer token ID → appended as the input for the next step.
+- **Where this appears in SGLang:**
+  - `python/sglang/srt/models/llama.py` (942 L): `LlamaForCausalLM`, `LlamaModel`, `LlamaDecoderLayer`, `LlamaAttention`, `LlamaMLP`.
+  - `python/sglang/srt/layers/sampler.py` (1,063 L): `Sampler.forward`.
+
+---
+
+## 2. Prefill vs Decode
+
+- **Intuition:** **Prefill** is compiling a whole book at once (compute-heavy, parallelizable across prompt tokens). **Decode** is typing one word at a time while re-reading your notes (memory-bandwidth-heavy, sequential).
+- **Precise definition:**
+  - **Prefill (called `EXTEND` in SGLang!):** processes $N_{\text{prompt}}$ uncached tokens in parallel. Arithmetic intensity $\approx N_{\text{prompt}} \gg I^*$ → **compute-bound**.
+  - **Decode:** processes 1 new token per sequence. Arithmetic intensity $\approx B$ FLOP/B (usually $\ll I^*$) → **memory-bound**.
+- **Worked example (Llama-8B FP16 on A100-80GB, $\eta_c=0.5, \eta_m=0.8$):**
+  - Decode $B=1$: reads 16 GB weights → **10.39 ms** (`memory-bound`).
+  - Prefill 2,048 tokens: $2048 \times 16\text{ GFLOP} / 156\text{ TFLOP/s} \approx$ **210.6 ms** (`compute-bound`).
+- **Where this appears in SGLang:**
+  - `python/sglang/srt/model_executor/forward_mode.py` (132 L): `ForwardMode` (`is_prefill`, `is_extend`, `is_decode`, `is_mixed`, `is_target_verify`). *Common confusion:* SGLang calls any prefill/chunked-prefill/prefix-cached-suffix step **`EXTEND`**, because it extends an existing cached prefix!
+
+---
+
+## 3. KV cache & its memory math
+
+- **Intuition:** Because of causal masking, past tokens' Keys and Values never change when new tokens arrive. Saving them turns $O(n^2)$ recomputation into $O(n)$ projection work — at the cost of RAM/HBM that limits concurrency.
+- **Precise formula (per token):**
+  $$\text{KV}_{\text{bytes/tok}} = 2 \times L \times H_{kv} \times d_h \times b_{kv}$$
+- **Worked examples (FP16, $b_{kv}=2$):**
+  - **8B-like** ($L=32, H_{kv}=8, d_h=128$): $2 \times 32 \times 8 \times 128 \times 2 = \mathbf{128\;\text{KiB/token}}$ → 8k seq = **1.00 GiB**.
+  - **70B-like** ($L=80, H_{kv}=8, d_h=128$): $2 \times 80 \times 8 \times 128 \times 2 = \mathbf{320\;\text{KiB/token}}$ → 8k seq = **2.50 GiB**.
+  - Switching `--kv-cache-dtype` to FP8 ($b_{kv}=1$) **halves** both numbers.
+- **Where this appears in SGLang:**
+  - `python/sglang/srt/mem_cache/memory_pool.py` (6,701 L): `ReqToTokenPool`, `KVWriteLoc`.
+  - Flag: `--kv-cache-dtype` (`arg_groups/fields/model.py`).
+
+---
+
+## 4. Attention variants: MHA, MQA, GQA & MLA
+
+- **Intuition:** Why store 32 separate copies of Keys & Values when nearby query heads can share them — or compress K/V into a single tiny latent vector?
+- **Precise comparison:**
+  - **MHA (Multi-Head Attention):** $H_{kv} = H_q$ (every query head owns unique K & V). Largest KV cache.
+  - **GQA (Grouped-Query Attention):** $1 < H_{kv} < H_q$ (groups of query heads share K & V; e.g., Llama-3 uses 4:1 or 8:1).
+  - **MQA (Multi-Query Attention):** $H_{kv} = 1$ (all query heads share 1 K & 1 V head).
+  - **MLA (Multi-Head Latent Attention, DeepSeek-V2/V3 style):** projects hidden state down into a **low-rank compressed KV latent** ($d_c$, e.g. 512) plus a tiny decoupled RoPE key ($d_{\text{rope}}$, e.g. 64), caching `576` elements per layer instead of `2 × H_kv × d_h`!
+- **Where this appears in SGLang:**
+  - `models/llama.py` (`LlamaAttention` — GQA/MHA).
+  - `models/deepseek_v2.py` (3,761 L): `DeepseekV2AttentionMLA`.
+  - `layers/attention/flashmla_backend.py`, `layers/attention/flashinfer_mla_backend.py`.
+
+<AttentionKVCompare />
+
+---
+
+## 5. FlashAttention & FlashInfer-style kernels (conceptual)
+
+- **Intuition:** Think of streaming a huge SQL join in L1 cache tiles instead of writing the entire Cartesian product out to disk and reading it back.
+- **Precise problem:** Standard attention materializes the $N \times N$ score matrix $QK^T$ in slow HBM. **FlashAttention** splits $Q, K, V$ into tiles fitting inside fast on-chip **SRAM**, keeps running softmax statistics `(max, sum)` (**online softmax**), and never writes the $N \times N$ matrix to HBM! **FlashInfer** specializes this further for **ragged/paged KV caches** used in LLM serving (gathering non-contiguous pages via block tables).
+- **Worked example ($N = 8{,}192$, 32 query heads, FP16):**
+  - Naive score matrix per layer: $8192 \times 8192 \times 32 \times 2\;\text{B} = \mathbf{4.00\;\text{GiB/layer}}$! Across 32 layers = 128 GiB just for temporary scores — instant OOM without tiling!
+  - Tiled FlashAttention HBM intermediate: **$O(N)$** (just output tensor `[8192, 4096]` = **64 MiB**!).
+- **Where this appears in SGLang:**
+  - `python/sglang/srt/layers/radix_attention.py` (265 L): `RadixAttention` (the attention layer called inside model files, delegating to whichever backend is active!).
+  - `python/sglang/srt/layers/attention/base_attn_backend.py` (496 L): `AttentionBackend` (`init_forward_metadata`, `forward_extend`, `forward_decode`).
+  - Concrete backends: `flashinfer_backend.py`, `flashattention_backend.py`, `flashmla_backend.py`, `intel_amx_backend.py`.
+
+---
+
+## 6. Continuous batching
+
+- **Intuition:** A turnstile, not a train that waits for the slowest passenger. Finished requests exit the instant they emit EOS; waiting requests enter on the very next forward iteration.
+- **Worked example:** 8 slots; 1 request wants 2,000 tokens, 7 want 20 tokens. Static batching wastes $1 - (2140/16000) = \mathbf{86.6\%}$ of slot-steps; continuous batching refills those 7 slots at step 21.
+- **Where this appears in SGLang:**
+  - `python/sglang/srt/managers/scheduler.py` (7,296 L): `event_loop_normal`, `event_loop_overlap`, `get_next_batch_to_run`.
+  - `python/sglang/srt/managers/schedule_batch.py` (3,695 L): `ScheduleBatch`, `Req`.
+
+---
+
+## 7. Paged KV & token pools
+
+- **Intuition:** OS virtual memory for KV cache — fixed-size pages + per-request page table eliminate external fragmentation and slash internal waste to ~`page_size/2` tokens per request.
+- **Worked example:** 64k KV token slots, avg sequence 350 tokens, `--page-size 16` → average waste is ~7.5 slots/seq (**~2.1% waste** vs **91.3% waste** when reserving max 4,096 contiguously!).
+- **Where this appears in SGLang:**
+  - `python/sglang/srt/mem_cache/allocator/base.py` (432 L): `BaseTokenToKVPoolAllocator` (plus `paged.py`, `token.py`, `swa.py`, `mamba.py`).
+  - `python/sglang/srt/mem_cache/memory_pool.py`: `ReqToTokenPool` (maps `(req_pool_idx, logical_pos) -> physical_kv_slot`).
+  - `python/sglang/srt/managers/schedule_batch.py`: `retract_decode` / `retract_all` (SGLang's term for **preemption** when KV fills up!).
+  - Opt-in unified byte arena (`--enable-unified-memory`): `python/sglang/srt/mem_cache/kv/`.
+
+---
+
+## 8. Radix / prefix caching & eviction
+
+- **Intuition:** A compressed trie (like Go's `httprouter`) whose edges are token-ID sequences. Two prompts sharing a system prompt share the same KV pages instead of recomputing prefill.
+- **Worked example:** 20 system prompts × 1,500 tokens + 200 unique question tokens → **84.6% hit rate** with only a 50k-token cache (~6.4 GiB on Llama-8B FP16)!
+- **Key safety rules:** Lock/pin active request prefixes so eviction cannot delete KV blocks being read; evict **only unpinned leaves** (LRU or configured `--radix-eviction-policy`).
+- **Where this appears in SGLang:**
+  - `python/sglang/srt/mem_cache/radix_cache.py` (839 L): `RadixCache`, `RadixKey`, `TreeNode`, `match_prefix`, `insert`.
+  - `python/sglang/srt/mem_cache/base_prefix_cache.py` (953 L): `CacheRequestHandle`, `PrefixCacheTrait`.
+  - `python/sglang/srt/mem_cache/evict_policy.py` and `unified_cache/` (hybrid models).
+  - Flags: `--disable-radix-cache`, `--radix-eviction-policy`, `--enable-hierarchical-cache` (HiCache L2 host RAM / L3 storage).
+
+---
+
+## 9. Chunked prefill, scheduling policies & admission control
+
+- **Intuition:** Cap each step's token budget like Ethernet MTU framing so a 7,000-token prompt never freezes 63 streaming users! Order the waiting queue smartly without starving long requests.
+- **Worked example:** Llama-8B/A100, 6 req/s, 10% 7k prompts: uncapped prefill-priority stalls ITL p99 at **736 ms** (max 4,618 ms); `--chunked-prefill-size 512` bounds ITL p99 to **53 ms**!
+- **Key policies in SGLang:**
+  - `lpm` (longest prefix match — maximizes RadixCache hits!).
+  - `fcfs` (first come first served — fair).
+  - `shortest-prefill-first` (cuts median TTFT; pair with `--shortest-prefill-aging-factor` to prevent starvation!).
+- **Where this appears in SGLang:**
+  - `python/sglang/srt/managers/schedule_policy.py` (2,546 L): `SchedulePolicy.calc_priority`, `CacheAwarePolicy`, `PrefillAdder.add_one_req`.
+  - `python/sglang/srt/managers/scheduler_components/dynamic_chunk_sizer.py`.
+  - Flags: `--chunked-prefill-size`, `--max-prefill-tokens`, `--max-running-requests`, `--max-queued-requests`, `--schedule-policy`, `--shortest-prefill-aging-factor`.
+
+Continue to [Prereqs 2 · Systems & Serving](#/chapter/sglang-prereqs-systems) →

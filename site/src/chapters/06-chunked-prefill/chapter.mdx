@@ -1,0 +1,220 @@
+import simSrc from '@repo/pkg/sim/engine.go?raw'
+import { ChunkedPrefillScheduler } from './widgets/ChunkedPrefillScheduler'
+
+# Chunked Prefill and the Stall Problem
+
+<Prereq>
+
+Builds on [Chapter 01](#/chapter/gpu-roofline) (decode is memory-bound, prefill is compute-bound) and [Chapter 03](#/chapter/batching) (continuous batching mixes arriving prompts with active decoders).
+
+</Prereq>
+
+## The question first
+
+**63 users** are smoothly streaming answers at **~12 ms per token** on an A100 running Llama-8B. Suddenly, user #64 uploads a **7,000-token PDF**!
+
+<Predict
+  id="ch06-stall"
+  question="In an uncapped prefill-priority continuous batcher (original vLLM style), what do the 63 streaming users experience?"
+  options={[
+    'Zero pause — prefill runs in parallel on idle cores',
+    'A ~25 ms tiny hiccup',
+    'A massive ~700 ms (or multi-second!) freeze in their token stream',
+    'Their connections drop with HTTP 429',
+  ]}
+>
+
+**Every single one of the 63 streaming users freezes for ~736 ms (p99) — and up to 4.6 seconds (max) when multiple long prompts pile up!**
+
+Throughput dashboards look totally fine, yet users feel like the stream hung. **Chunked prefill** (Sarathi / Sarathi-Serve, OSDI 2024) fixes this by putting a **token budget** on every GPU step: active decoders always go first, and the long prompt is sliced into small chunks (e.g., 512 tokens) that **piggyback** on the memory-bound decode step's weight reads!
+
+</Predict>
+
+## Backend intuition: cooperative time-slicing / packet framing
+
+If a single-lane network switch sends a **10 MB jumbo frame** ahead of 63 tiny VoIP audio packets, every call stutters. Ethernet/QoS solves this by **fragmenting large payloads into small MTU packets** and prioritizing latency-sensitive audio frames first.
+
+Chunked prefill is literally **MTU framing for GPU steps**:
+- **Decodes** = tiny VoIP packets (1 token each, tight ITL SLO).
+- **Prefills** = jumbo frames (7,000 tokens, tolerant of slightly spread-out TTFT).
+- **`max_num_batched_tokens` (token budget)** = the MTU size!
+
+---
+
+## Full theory: piggybacking and budget selection
+
+### 1. Why piggybacking is almost free
+
+Recall Chapter 01: a decode step with $B = 48$ sequences on A100-80GB (Llama-8B FP16) has:
+- Weight read time: **~9.81 ms** (already paid!).
+- Compute time for 48 tokens: $48 \times 0.102\;\text{ms} \approx \mathbf{4.9\;\text{ms}}$ — so the tensor cores are sitting **~50%+ idle!**
+- Adding a **chunk of 48 prompt tokens** (or up to the ridge point!) executes in that idle compute window while the weights are *already* in registers/SRAM.
+
+### 2. Choosing the token budget from your ITL SLO
+
+Let $B_{\text{step}}$ be the per-step token budget (`max_num_batched_tokens`). Every step's duration is bounded by:
+
+$$T_{\text{step}}(B_{\text{step}}) \approx \max\!\left(\frac{B_{\text{step}} \cdot 2P}{P_{\text{eff}}},\; \frac{W + \text{KV}_{\text{read}}}{B_{\text{eff}}}\right) + t_{\text{ovh}}$$
+
+Therefore, to guarantee streaming ITL never exceeds an SLO ceiling $\text{ITL}_{\max}$:
+
+$$B_{\text{step}} \le \frac{(\text{ITL}_{\max} - t_{\text{ovh}}) \cdot P_{\text{eff}}}{2P}$$
+
+#### Worked example: Llama-8B on A100-80GB, target ITL ≤ 60 ms
+- Effective FLOP/s: $P_{\text{eff}} = 156\;\text{TFLOP/s}$, $2P = 16\;\text{GFLOP/tok}$ (~**0.1026 ms/token**).
+- Budget = **512 tokens**: $512 \times 0.1026 \approx \mathbf{52.5\;\text{ms}} + 0.5 \approx \mathbf{53\;\text{ms}}$ — matches our Go simulator **to the millisecond!**
+- Budget = **2048 tokens**: **211 ms** (smooth compared to 4,618 ms, but blows past a 60 ms SLO!).
+- Budget = **128 tokens**: **14 ms** ITL (butter-smooth!), **but** a 7,000-token prompt needs **~88 iterations** — dragging TTFT p99 back up!
+
+### 3. The hidden cost our simple model omits
+
+<Callout kind="warn" title="Honesty check: repeated KV reads">
+
+When a 7,000-token prompt is processed in 14 chunks of 512 tokens:
+- Chunk 1 reads 0 prior KV.
+- Chunk 2 reads 512 prior KV.
+- Chunk 14 reads **6,656** prior KV!
+
+Across all $C$ chunks of prompt length $N$, chunked prefill re-reads $\approx \frac{C-1}{2} N$ KV tokens (and smaller matmul tiles reduce MFU). That is why **very tiny budgets** (e.g., 64–128) hurt aggregate prefill throughput noticeably on real GPUs — a cost `pkg/sim` does **not** currently model. Always state this caveat when quoting simulated numbers!
+
+</Callout>
+
+---
+
+## Interactive explorer: uncapped stalls vs token budget
+
+Play with **Token budget / step** below:
+1. Click **`Uncapped (stall!)`** — notice the giant red bar where decode tokens drop to **0** and worst ITL explodes!
+2. Step down **`2048` → `1024` → `512` → `256` → `128`** — watch the red stall vanish, decoders stay filled every single iteration, and worst ITL collapse into green!
+3. Watch **`Prefill steps`** rise at `128` — illustrating the ITL-vs-TTFT U-curve.
+
+<ChunkedPrefillScheduler />
+
+---
+
+## How real systems do chunked prefill
+
+<Callout kind="real" title="Sarathi-Serve, vLLM & SGLang">
+
+- **Sarathi-Serve (OSDI 2024, arXiv 2403.02310):** Formalized *stall-free scheduling* with hybrid prefill+decode batches and proved that splitting prefills hits a much better throughput-vs-ITL Pareto frontier.
+- **vLLM:** Controlled by `--enable-chunked-prefill` (enabled by default in modern V1 engine — verify your version) and `--max-num-batched-tokens`.
+- **SGLang:** Supports `--chunked-prefill-size` and composes cleanly with RadixAttention (cached prefix tokens are skipped **before** chunking!).
+- **TensorRT-LLM:** Supports chunked context in its in-flight batcher.
+
+</Callout>
+
+---
+
+## Failure modes & production gotchas
+
+<Callout kind="break" title="Budget misconfiguration traps">
+
+1. **Budget smaller than `max_num_seqs`:** If `max_num_seqs = 256` and `token_budget = 128`, decoders starve each other and prefills wait forever! Always ensure `token_budget >= max_num_seqs + meaningful_chunk` (or reserve a minimum prefill share).
+2. **Starving long prefills during continuous decode bursts:** If decoders consume 100% of the budget every step, newcomers never finish prefill (TTFT explodes). Reserve a minimum chunk quota or use weighted priority.
+3. **Chunked prefill + long prompts on colocated GPUs still loses to disaggregation at extreme scale:** When workloads have huge 32k–128k prompts alongside ultra-strict 20 ms ITL SLOs, separating prefill and decode onto dedicated GPU pools (**Chapter 09**) removes interference altogether.
+
+</Callout>
+
+---
+
+## Papers to read
+
+- **Agrawal et al. — *SARATHI: Efficient LLM Inference by Piggybacking Decodes with Chunked Prefills* (arXiv 2308.16369):** Introduces chunked prefill and decode piggybacking.
+- **Agrawal et al. — *Taming Throughput-Latency Tradeoff in LLM Inference with Sarathi-Serve* (OSDI 2024, arXiv 2403.02310):** Stall-free batching, goodput evaluation under strict TPOT/TTFT SLOs, and comparison against early disaggregation designs.
+
+---
+
+## Lab walkthrough: real measured output
+
+Run `make lab CH=06` (Llama-8B on A100, 6 req/s, 10% of requests carry a 7,000-token prompt):
+
+<Measured source="make lab CH=06 (pkg/sim: uncapped vs chunked prefill budgets)">
+
+| policy (budget) | tok/s | TTFT p50 | TTFT p99 | ITL p99 | ITL max | E2E p99 |
+|---|---:|---:|---:|---:|---:|---:|
+| continuous (no cap) | 1,086 | 2.12 s | 4.84 s | **736 ms** | **4,618 ms** | 41.65 s |
+| chunked (4096) | 1,109 | 1.01 s | 4.30 s | 421 ms | 421 ms | 38.77 s |
+| chunked (2048) | 1,112 | 0.86 s | 4.19 s | 211 ms | 211 ms | 38.40 s |
+| chunked (1024) | 1,120 | 0.65 s | 3.89 s | 106 ms | 106 ms | 36.90 s |
+| chunked (512) | 1,133 | **0.55 s** | **3.56 s** | **53 ms** | **53 ms** | 31.80 s |
+| chunked (256) | 1,157 | 0.64 s | 3.92 s | 27 ms | 27 ms | 25.63 s |
+| chunked (128) | 1,205 | 0.77 s | 4.35 s | **14 ms** | **14 ms** | 17.85 s |
+
+</Measured>
+
+Notice the classic **U-shaped TTFT curve**: TTFT p99 drops from 4.84 s → **3.56 s** at budget 512, then turns **back up** to 4.35 s at budget 128 because long prompts require too many iterations.
+
+<CodeExcerpt code={simSrc} path="pkg/sim/engine.go" from="case cfg.Policy == Chunked:" title="Decodes first, then leftover token budget for prefill chunks" />
+
+---
+
+## Build it yourself
+
+Open <Source path="labs/06-chunked-prefill/exercise/exercise.go" /> and implement `Plan(budget, waitingDecodes, pendingPrefills)` — decoders first, leftover budget allocated FIFO to prompt chunks. Verify:
+
+```bash
+make exercise CH=06
+make solution CH=06
+```
+
+**Extension idea:** Make `pkg/sim` adapt `TokenBudget` dynamically from live observed step time to stay under a target `ITL` SLO (control loop!).
+
+---
+
+## Interview questions & model answers
+
+<details>
+<summary>Q1. What is the prefill-decode interference problem?</summary>
+
+In a single engine running both phases, a long compute-bound prefill (e.g., 7,000 tokens ≈ 0.7 s on A100 8B) monopolizes the GPU for an entire step. Every active streaming user pauses simultaneously, blowing up **ITL p99** even though aggregate throughput looks healthy.
+
+</details>
+
+<details>
+<summary>Q2. How does chunked prefill fix stalls, and why is piggybacking cheap?</summary>
+
+It caps total tokens processed per iteration (`max_num_batched_tokens`), always schedules active decode tokens (1 per sequence) first, and fills the leftover budget with a slice of a waiting prompt. Because decode steps are memory-bound, GPU compute units sit mostly idle while weights stream from HBM — so processing extra prefill tokens inside the same step reuses weights already in registers.
+
+</details>
+
+<details>
+<summary>Q3. How do you pick `max_num_batched_tokens` in production?</summary>
+
+Start from your **ITL SLO**: divide the allowed step time (minus overhead) by the model's per-token compute time to get the upper bound on chunk tokens (e.g., ~512 for 8B/A100 targeting ~53 ms ITL). Then verify TTFT p99 and throughput empirically — too small inflates repeated KV reads and hurts prefill efficiency.
+
+</details>
+
+<details>
+<summary>Q4. Why does `pkg/sim` show TTFT p99 turning back UP at budget 128?</summary>
+
+At budget 128, a 7,000-token prompt takes 55–88 separate steps (competing with ~48 active decoders taking 48 of those 128 tokens every iteration!). Each prompt takes much longer in wall-clock time to complete prefill and emit its first token.
+
+</details>
+
+<details>
+<summary>Q5. Chunked prefill vs P/D disaggregation: how do you decide?</summary>
+
+Start with **chunked prefill** (single pool, much simpler ops, no KV network transfer, great up to moderate prompt lengths). Move to **prefill/decode disaggregation** (Chapter 09) when you have high inter-node bandwidth (NVLink/RDMA), extreme long-prompt traffic, strict decoupled TTFT vs ITL SLOs, or want independent GPU types/parallelism for prefill vs decode.
+
+</details>
+
+<details>
+<summary>Q6. How does chunked prefill compose with prefix caching?</summary>
+
+Seamlessly! First match the prompt against the radix tree / block hash cache (Chapter 05), skip all cached prefix tokens, and apply chunking strictly to the remaining **unmatched suffix**.
+
+</details>
+
+<details>
+<summary>Q7. What hidden cost makes real chunked prefill slightly less free than roofline models suggest?</summary>
+
+Two real overheads: (1) each chunk's attention pass must **re-read all previously computed KV tokens** for that prompt (quadratic read overhead across chunks), and (2) smaller chunk matmuls have lower tensor-core utilization than one large prefill GEMM.
+
+</details>
+
+<details>
+<summary>Q8. How would you prevent a burst of long-prompt arrivals from starving streaming users even with chunked prefill enabled?</summary>
+
+Lower the budget cap dynamically when ITL approaches its SLO threshold, enforce fair per-tenant prefill quotas, cap max concurrent prefill chunks, or route giant prompts (e.g., >16k tokens) to a separate high-latency / long-context pool.
+
+</details>

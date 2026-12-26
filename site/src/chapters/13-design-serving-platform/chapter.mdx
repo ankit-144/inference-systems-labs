@@ -1,0 +1,164 @@
+import { CapacityCalculator } from './widgets/CapacityCalculator'
+
+# Design: Multi-Tenant LLM Serving Platform
+
+<Prereq>
+
+Interview prompt: *"Design a multi-tenant, multi-model LLM serving platform handling 200 RPS peak on a 70B model with streaming, strict TTFT/ITL SLOs, fairness across enterprise/free tiers, and cost tracking."*
+
+</Prereq>
+
+Use this exact 8-step skeleton in every LLM systems design interview — **name the bottleneck out loud within the first 3 minutes**:
+1. Requirements & SLOs
+2. Back-of-the-envelope capacity math (interactive calculator below!)
+3. End-to-end architecture & data flow
+4. Admission control, backpressure & fairness
+5. Multi-model / LoRA placement & weight loading
+6. Scaling & graceful drain
+7. Failures, safety & observability
+8. Trade-offs & senior follow-ups
+
+---
+
+## 1. Clarify requirements & SLOs
+
+| Dimension | Example Interview Numbers | Why it drives the design |
+|---|---|---|
+| **Models** | Llama-3-70B (primary), 8B (fast tier), + 20 LoRA adapters | Sets TP degree, memory pool layout, multi-LoRA kernels |
+| **Traffic** | 200 RPS peak, 45% avg-to-peak, bursts 3× in 2 min | Sets fleet size, headroom, and autoscaling strategy |
+| **Sequence shapes** | Avg prompt 2,000 tok (50% shared system prefix), avg output 300 tok, max 32k | Drives KV capacity, prefix caching, P/D ratio |
+| **SLOs (Interactive)** | TTFT p99 ≤ 500 ms, ITL p99 ≤ 50 ms, availability 99.9% | Forces continuous batching + chunked prefill or P/D split |
+| **SLOs (Batch tier)** | E2E ≤ 10 min, cheaper spot GPUs | Separates priority queues & spot fleets |
+| **Tenants** | Enterprise (guaranteed floor) vs Free (best-effort) | Per-tenant token buckets, `cache_salt` isolation, fairness |
+
+---
+
+## 2. Capacity math (interactive calculator)
+
+Adjust the sliders live during mock interviews to sanity-check your estimates!
+
+<CapacityCalculator />
+
+### Worked reference calculation (200 RPS, Llama-70B FP8 + FP8 KV, H100-SXM)
+
+1. **Weights & minimum TP:**
+   - $70\text{B} \times 1\;\text{byte (FP8)} = 70\;\text{GB}$ weights.
+   - Fits on 1× H100-80GB in theory, *but* only ~2 GB left for KV cache! Using **`TP=2`** gives 35 GB weights/GPU → **~37 GB/GPU for KV** (**74 GB KV per 2-GPU replica**).
+2. **KV per request:**
+   - $2 \times 80 \times 8 \times 128 \times 1\;\text{B} = \mathbf{160\;\text{KiB/tok}}$.
+   - Average request (2,300 tokens) = $2300 \times 160\;\text{KiB} \approx \mathbf{359\;\text{MiB}}$.
+   - Max concurrent requests per TP=2 replica ≈ $(2 \times 72\;\text{GB} - 70\;\text{GB}) / 160\;\text{KiB} \approx 451\text{k tokens} \implies \mathbf{196\;\text{seqs}}$ at 2,300 tok/req!
+3. **Effective prefill & decode load (with 50% prefix hit):**
+   - Prefill compute tokens/s = $200 \times 2000 \times (1 - 0.50) = \mathbf{200{,}000\;\text{tok/s}}$.
+   - Decode output tokens/s = $200 \times 300 = \mathbf{60{,}000\;\text{tok/s}}$.
+4. **Replicas (with 1.35× headroom):**
+   - Compare peak prefill demand vs effective H100 FP8 prefill rate + decode demand vs batch-64 decode rate (always verify with a real load test on your exact model/engine!).
+
+---
+
+## 3. End-to-end architecture
+
+```text
+                       ┌───────────────────────────────────────────┐
+Clients ──HTTPS/SSE───▶│ API Gateway (Auth, Quotas, Token Buckets) │
+                       └────────────────────┬──────────────────────┘
+                                            ▼
+                       ┌───────────────────────────────────────────┐
+                       │  LLM Router (Model, Prefix-Affinity, P2C) │
+                       │  signals: waiting_toks, kv_util, warm_pfx │
+                       └───────┬───────────────────────────┬───────┘
+                               ▼                           ▼
+                 ┌──────────────────────────┐ ┌──────────────────────────┐
+                 │  Interactive Pool (TP=2) │ │   Batch Pool (Spot/Offl) │
+                 │  Prefill ─RDMA─▶ Decode  │ │  Colocated high-batch    │
+                 │  PagedKV + Radix + Chunk │ │  No strict ITL SLO       │
+                 └─────────────┬────────────┘ └────────────┬─────────────┘
+                               │                           │
+        ┌──────────────────────┴─────────┬─────────────────┴──────────────┐
+        ▼                                ▼                                ▼
+┌───────────────┐              ┌──────────────────┐             ┌──────────────────┐
+│ Weight Store  │              │ Prometheus/OTel  │             │ Billing & Usage  │
+│ (NVMe + S3)   │              │ Goodput, KV, KL  │             │ In/Cached/Out tok│
+└───────────────┘              └──────────────────┘             └──────────────────┘
+```
+
+### Data path walkthrough
+1. **Gateway** authenticates tenant, checks token-bucket quota (estimated prompt + max_tokens), assigns priority tier (`interactive` vs `batch`) and `cache_salt = hash(tenant_id)`.
+2. **Router** hashes leading prefix (first 256–1024 tokens), checks candidate replicas holding that prefix, picks lightest candidate within `load <= 1.5 × minLoad` (Chapter 09).
+3. **Engine** runs continuous batching + paged KV + prefix caching + chunked prefill (or disaggregates prefill → RDMA KV transfer → decode).
+4. **Billing** emits async usage events separating `prompt_tokens`, `cached_prompt_tokens`, and `output_tokens` (exact per-tenant cost accounting).
+5. **Cancellation** propagates HTTP `r.Context()` disconnect immediately to free GPU slots and KV blocks.
+
+---
+
+## 4. Admission control, fairness & noisy-neighbor defense
+
+- **Bounded queues per tier** (never infinite!): return **`429 Too Many Requests` + `Retry-After`** immediately once predicted queue wait exceeds the request's deadline.
+- **Enterprise reservations:** guaranteed minimum replicas (or weighted fair queueing slots) so a free-tier spike never starves paying customers.
+- **Long-context isolation:** route prompts >16k tokens to a dedicated long-context pool so one 128k PDF can't wipe out KV capacity for 32 normal users.
+
+## 5. Multi-model & LoRA multiplexing
+
+- **Hot base models** stay pinned in dedicated replica pools.
+- **Cold / long-tail models** run on a scale-to-zero pool backed by fast NVMe/object-store streaming loaders.
+- **Many fine-tuned LoRAs on 1 base model:** keep base weights pinned, stream small adapter weights (tens of MB) dynamically on CPU→GPU LRU cache, and route requests with the same LoRA to the same replica for batch efficiency.
+
+## 6. Failures, safety & observability
+
+- **Mid-stream replica crash:** SSE stream terminates with structured error event; client retries cleanly (or resumes with prefix cache hit on another replica!).
+- **Slow/degraded replica (ECC errors, thermal throttle):** Router tracks per-replica step/ITL EWMA and ejects outliers automatically.
+- **Bad model/quant rollout:** Tiered canary (1% → 10% → 100%) gated on **goodput AND deterministic golden eval pass rate + KL divergence** (Chapter 10).
+- **Dashboard top row:** Goodput RPS, TTFT/ITL p50/p99, waiting tokens, KV%, preemptions/min, 429%, prefix hit %, eval pass %.
+
+## 7. Key trade-offs to articulate out loud
+
+1. **Colocated chunked prefill vs P/D disaggregation:** Simplicity & single pool vs zero interference & independent GPU sizing (needs RDMA/NVLink).
+2. **FP8 / W4A16 vs FP16:** Lower $/token & huge KV gain vs quality risk (requires evals).
+3. **Strict prefix affinity vs load balance:** Higher cache hit % vs hot-spot risk (solved by bounded-load overflow).
+4. **Dedicated per-tenant pools vs shared pool:** Strict isolation & zero timing side channels vs lower statistical multiplexing / higher cost.
+
+---
+
+## Follow-up deep-dive Q&As
+
+<details>
+<summary>Q1. How do you estimate token count before calling the engine for admission/rate limiting?</summary>
+
+Run a fast CPU tokenizer at the gateway (e.g., Rust/Go BPE tokenizer taking &lt;100 µs for a typical prompt) — or approximate `len(bytes)/4` strictly for coarse throttling and reconcile the exact `prompt_tokens + output_tokens` against the tenant's token bucket after completion.
+
+</details>
+
+<details>
+<summary>Q2. How do you bill fairly when prefix caching skips 80% of prefill?</summary>
+
+Meter three separate counters per request: `uncached_input_tokens`, `cached_input_tokens` (discounted, e.g., 50–90% off depending on business model), and `output_tokens` (most expensive per token because decode consumes both memory bandwidth and concurrency duration!).
+
+</details>
+
+<details>
+<summary>Q3. How do you prevent a tenant from exhausting your KV cache with `max_tokens=32000` requests?</summary>
+
+Don't reserve `max_tokens` up front (PagedAttention!). Instead enforce **per-tenant in-flight token caps**, max prompt+output limits per tier, and dynamic **preemption** with fair victim selection (evict sequences from the tenant exceeding its share first!).
+
+</details>
+
+<details>
+<summary>Q4. What happens during a regional GPU outage?</summary>
+
+DNS/global L7 routes overflow to a secondary region running warm active-active minimum capacity (e.g., 30% headroom). Non-critical batch tier pauses/sheds immediately to free capacity for interactive enterprise traffic until spare GPUs spin up.
+
+</details>
+
+<details>
+<summary>Q5. Why NOT run a single giant `TP=8` cluster for Llama-70B FP8?</summary>
+
+Two `TP=4` (or four `TP=2`) replicas beat one `TP=8` on fault domain (1 bad GPU only kills 25–50% of capacity instead of 100%), reduced all-reduce synchronization overhead, and higher scheduling flexibility. Only use `TP=8` when latency SLOs demand every drop of aggregate HBM bandwidth.
+
+</details>
+
+<details>
+<summary>Q6. Where does speculative decoding fit in a multi-tenant platform?</summary>
+
+Enable it selectively on **low-batch, strict-latency tiers** (e.g., Enterprise Real-Time / Coding Copilot / Voice) and disable or lower $k$ automatically when batch size crosses the compute-bound ridge point!
+
+</details>

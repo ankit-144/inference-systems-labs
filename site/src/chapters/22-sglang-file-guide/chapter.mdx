@@ -1,0 +1,152 @@
+# SGLang: File-by-File Reading Guide & Request Walkthrough
+
+<Prereq>
+
+Every file path, line count, class/function name, and CLI flag on this page was directly verified in `~/dev/sglang` (commit **`30e076faf2`**, 2026-11-23). Live server commands requiring GPUs or AMX CPUs are explicitly marked **unverified locally**.
+
+</Prereq>
+
+## 1. Recommended reading order (12-stop tour)
+
+Follow this order — **not** alphabetical order — so every file builds on the previous one:
+
+| Stop | File / directory | Read these prereqs first |
+|---:|---|---|
+| 1 | `srt/entrypoints/http_server.py` + `openai/serving_chat.py` | [Prereqs 3](#/chapter/sglang-prereqs-stack) (`asyncio`) |
+| 2 | `srt/managers/io_struct.py` + `tokenizer_manager.py` | [Prereqs 3](#/chapter/sglang-prereqs-stack) (ZMQ/msgpack) |
+| 3 | `srt/managers/detokenizer_manager.py` *(read all 510 L!)* | [Prereqs 3](#/chapter/sglang-prereqs-stack) |
+| 4 | `srt/managers/scheduler_components/{ipc_channels,request_receiver}.py` | [Prereqs 3](#/chapter/sglang-prereqs-stack) (`zmq.NOBLOCK`) |
+| 5 | `srt/managers/schedule_batch.py` + `schedule_policy.py` | [Prereqs 1](#/chapter/sglang-prereqs-inference) (batching/chunking) |
+| 6 | `srt/managers/scheduler.py` *(key methods only!)* | [Prereqs 1](#/chapter/sglang-prereqs-inference) + [3](#/chapter/sglang-prereqs-stack) |
+| 7 | `srt/mem_cache/README.md` → `radix_cache.py` → `allocator/base.py` → `memory_pool.py` | [Prereqs 1](#/chapter/sglang-prereqs-inference) (KV/paging/radix) |
+| 8 | `srt/managers/tp_worker.py` → `model_executor/{forward_mode,forward_batch_info,model_runner}.py` | [Prereqs 2](#/chapter/sglang-prereqs-systems) (CUDA Graphs) |
+| 9 | `srt/models/llama.py` → `srt/layers/radix_attention.py` → `layers/attention/base_attn_backend.py` | [Prereqs 1](#/chapter/sglang-prereqs-inference) + [3](#/chapter/sglang-prereqs-stack) |
+| 10 | `srt/sampling/` + `srt/constrained/grammar_manager.py` + `srt/layers/sampler.py` | [Prereqs 2](#/chapter/sglang-prereqs-systems) (grammars) |
+| 11 | `sgl-router/ARCHITECTURE.md` → `src/policies_reorg/` → `srt/disaggregation/{prefill,decode}.py` | [Prereqs 2](#/chapter/sglang-prereqs-systems) + [3](#/chapter/sglang-prereqs-stack) (Rust) |
+| 12 | `srt/observability/` + `srt/server_args.py` + `arg_groups/fields/` + `speculative/`/`lora/`/`eplb/` | [Prereqs 2](#/chapter/sglang-prereqs-systems) |
+
+---
+
+## 2. File-by-file & directory-by-directory field notes
+
+### `python/sglang/srt/entrypoints/` (78 py · 33,368 L)
+- **What it does:** FastAPI HTTP/SSE server, OpenAI & Anthropic wire adapters, and Python `Engine` API.
+- **Read first:** `http_server.py` (`openai_v1_chat_completions`, `generate_request`, `launch_server`), `openai/serving_chat.py` (`OpenAIServingChat.handle_request`), `engine.py` (`Engine.generate`, `Engine.async_generate`).
+- **Connects to:** Receives from clients or `sgl-router`; forwards into `TokenizerManager`.
+- **Common confusion:** `http_server.py` does **not** schedule batches or touch KV cache — it is strictly HTTP validation + SSE plumbing!
+
+### `python/sglang/srt/managers/` (69 py · 51,295 L)
+- **What it does:** All multi-process orchestration: tokenization, ZMQ IPC, continuous batching, chunking, retraction, TP worker bridge, and detokenization.
+- **Read first:**
+  - `io_struct.py` (3,043 L): `BaseReq`, `BaseBatchReq`, `msgpack_encode`.
+  - `tokenizer_manager.py` (4,567 L): `TokenizerManager`, `generate_request`, `_send_one_request`, `handle_loop`, `ReqState`.
+  - `scheduler_components/ipc_channels.py`: `SchedulerIpcChannels.create` (exact `zmq.PULL`/`zmq.PUSH` topology).
+  - `scheduler_components/request_receiver.py`: `SchedulerRequestReceiver._pull_raw_reqs`.
+  - `schedule_batch.py` (3,695 L): `Req`, `ScheduleBatch` (`prepare_for_extend`, `prepare_for_decode`, `retract_decode`, `retract_all`).
+  - `schedule_policy.py` (2,546 L): `SchedulePolicy.calc_priority`, `PrefillAdder.add_one_req`.
+  - `scheduler.py` (7,296 L): `event_loop_normal`, `event_loop_overlap`, `process_input_requests`, `get_next_batch_to_run`, `get_new_batch_prefill`, `run_batch`, `process_batch_result`.
+  - `tp_worker.py` (809 L): `TpModelWorker.forward_batch_generation`.
+  - `detokenizer_manager.py` (510 L): `DetokenizerManager.event_loop`, `trim_matched_stop`.
+- **Common confusions:**
+  1. `Scheduler` does **not** have a single `recv_requests` method on `Scheduler` anymore — draining moved into `scheduler_components/request_receiver.py`!
+  2. `EXTEND` means *prefill (or remaining chunk / uncached suffix)*, not "extend output by 1 token".
+  3. **Retraction** = preemption (freeing KV slots & moving request back to waiting queue).
+
+### `python/sglang/srt/mem_cache/` (222 py · 118,979 L)
+- **What it does:** Owns KV/SSM-state pools, free-slot allocators, prefix radix trees, HiCache L2/L3 offloading, and the unified byte arena (`kv/`).
+- **Read first:** `README.md` (111 L), `radix_cache.py` (839 L: `RadixCache`, `RadixKey`, `TreeNode`), `base_prefix_cache.py` (953 L), `allocator/base.py` (432 L: `BaseTokenToKVPoolAllocator`), `memory_pool.py` (6,701 L: `ReqToTokenPool`).
+- **Connects to:** Called by `Scheduler` (`match_prefix` / `insert` / `alloc`) and by `AttentionBackend` (physical KV read/write).
+- **Common confusions:**
+  1. **`Allocator` means two different things:** slot allocators (`allocator/`, inheriting `BaseTokenToKVPoolAllocator`) vs host tensor allocators (`pool_host/common.py`, `storage/`).
+  2. **Downward-only imports:** `pool/` must never import `allocator/` or `allocation.py`!
+
+### `python/sglang/srt/model_executor/` (75 py · 29,625 L)
+- **What it does:** Bridges CPU `ScheduleBatch` into GPU `ForwardBatch` and selects eager vs CUDA Graph execution.
+- **Read first:** `forward_mode.py` (132 L: `ForwardMode`), `forward_batch_info.py` (2,477 L: `ForwardBatch.init_new`), `model_runner.py` (2,682 L: `ModelRunner.forward`, `sample`), and `runner/{base_cuda_graph_runner,decode_cuda_graph_runner,prefill_cuda_graph_runner,eager_runner}.py`.
+- **Common confusion:** Older blog posts cite `model_executor/cuda_graph_runner.py` — in this tree it was split into **`model_executor/runner/base_cuda_graph_runner.py`**, **`decode_cuda_graph_runner.py`**, **`prefill_cuda_graph_runner.py`**, and **`row_bucket_graph_runner.py`** (plus `cpu_graph_runner.py`)!
+
+### `python/sglang/srt/layers/` & `layers/attention/` (496 py · 242,728 L)
+- **What it does:** Actual neural-network layers, attention backends, fused sampler, and quantization schemes.
+- **Read first:** `radix_attention.py` (265 L: `RadixAttention`), `attention/base_attn_backend.py` (496 L: `AttentionBackend`), `sampler.py` (1,063 L: `Sampler.forward`), and skim `quantization/` (`fp8.py`, `awq/`, `gptq/`).
+- **Common confusion:** `RadixAttention` is **not** the radix tree! It is the thin PyTorch attention module inside each layer that delegates to the configured `AttentionBackend` (FlashInfer, FlashAttention, FlashMLA, etc.). The tree itself is `mem_cache/radix_cache.py`!
+
+### `python/sglang/srt/sampling/` & `constrained/` (29 + 10 py)
+- **What it does:** Sampling parameter validation, penalties, stop regex, and structured-output grammar state machines/bitmasks.
+- **Read first:** `sampling/sampling_params.py` (515 L: `SamplingParams`), `sampling_batch_info.py` (239 L), `constrained/grammar_manager.py` (343 L: `GrammarManager`), `base_grammar_backend.py` (512 L: `BaseGrammarBackend`, `GrammarMask`).
+- **Common confusion:** Grammar compilation happens asynchronously off the GPU hot path; only the tiny bitmask apply hits logits before `Sampler.forward`.
+
+### `python/sglang/srt/models/` (345 py · 217,065 L)
+- **What it does:** Model architecture definitions wiring layers together.
+- **Read first:** `llama.py` (942 L: `LlamaForCausalLM`, `LlamaModel`, `LlamaDecoderLayer`, `LlamaAttention`, `LlamaMLP`), then `deepseek_v2.py` (3,761 L: `DeepseekV2ForCausalLM`, `DeepseekV2AttentionMLA`).
+- **Common confusion:** You rarely need to read all 345 model files — learn `llama.py` for dense GQA models and `deepseek_v2.py` for MLA + MoE.
+
+### `python/sglang/srt/disaggregation/` (45 py · 39,297 L)
+- **What it does:** Prefill/Decode split bootstrap, remote slot reservation, and KV transfer backends (`mooncake/`, `nixl/`, `mori/`, `ascend/`, `fake/`).
+- **Read first:** `prefill.py` (2,168 L: `PrefillBootstrapQueue`, `SchedulerDisaggregationPrefillMixin`), `decode.py` (4,597 L: `DecodeReqToTokenPool`, `alloc_for_decode_prealloc`), `mode.py`.
+- **Common confusion:** P/D disaggregation **still** uses `Scheduler` — it mixes in `SchedulerDisaggregationPrefillMixin` on prefill nodes and preallocates remote slots on decode nodes!
+
+### `sgl-router/` (Rust) + `speculative/`, `lora/`, `eplb/`, `distributed/`, `compilation/`, `observability/`, `arg_groups/`
+- **`sgl-router/`:** Read `ARCHITECTURE.md`, `src/policies_reorg/{mod,admission,cache_aware,power_of_two,session_aware}.rs`, and `sgl-kv-indexer/src/service.rs`.
+- **`speculative/`:** Start at `base_spec_worker.py` (`BaseSpecWorker`, `EagleDraftWorkerBase`).
+- **`lora/`:** `lora_manager.py`, `lora_registry.py`, `eviction_policy.py`, `lora_overlap_loader.py`.
+- **`eplb/`:** `eplb_manager.py` + `expert_distribution.py`.
+- **`distributed/`:** `communication_op.py` (164 L: `tensor_model_parallel_all_reduce`, `tensor_model_parallel_all_gather`).
+- **`compilation/`:** `compile.py` (`IntermediateTensors`), `torch_compile_decoration.py`, `cuda_piecewise_backend.py`.
+- **`observability/`:** `scheduler_stage_metrics.py` (197 L), `metrics_collector.py` (3,145 L).
+- **`arg_groups/fields/`:** 12 small files defining every CLI flag (much cleaner than grepping 988-line `server_args.py`!).
+
+---
+
+## 3. End-to-end request lifecycle walkthrough (14 verified hops)
+
+1. **`openai_v1_chat_completions`** (`entrypoints/http_server.py:1902`) — FastAPI receives `POST /v1/chat/completions`.
+2. **`OpenAIServingChat.handle_request`** (`entrypoints/openai/serving_chat.py`) — renders chat template, tools, and normalizes parameters.
+3. **`TokenizerManager.generate_request`** (`managers/tokenizer_manager.py`) — tokenizes prompt on CPU, registers `ReqState`.
+4. **`TokenizerManager._send_one_request`** (`managers/tokenizer_manager.py`) — serializes typed `io_struct.py` request and pushes over ZMQ.
+5. **`SchedulerIpcChannels` (`zmq.PULL`)** (`managers/scheduler_components/ipc_channels.py`) — IPC pipe delivers bytes to Scheduler subprocess.
+6. **`SchedulerRequestReceiver._pull_raw_reqs`** (`managers/scheduler_components/request_receiver.py`) — non-blocking `zmq.NOBLOCK` drain.
+7. **`Scheduler.process_input_requests`** (`managers/scheduler.py`) — wraps messages into `Req` objects and queues them.
+8. **`Scheduler.get_next_batch_to_run` → `get_new_batch_prefill`** (`managers/scheduler.py`) — decides decode vs extend vs mixed batch.
+9. **`SchedulePolicy.calc_priority` + `PrefillAdder.add_one_req` + `RadixCache.match_prefix`** (`schedule_policy.py`, `radix_cache.py`) — orders queue, matches cached prefix, enforces chunk budget, reserves KV slots.
+10. **`ScheduleBatch.prepare_for_extend`** (`managers/schedule_batch.py`) — packs tensors and block indices for the step.
+11. **`TpModelWorker.forward_batch_generation`** (`managers/tp_worker.py`) → **`ModelRunner.forward`** (`model_executor/model_runner.py`) — constructs `ForwardBatch.init_new` and dispatches `EagerRunner` or `DecodeCudaGraphRunner`.
+12. **`LlamaForCausalLM` → `RadixAttention` → `AttentionBackend.forward_extend` / `forward_decode`** (`models/llama.py`, `layers/radix_attention.py`, `layers/attention/base_attn_backend.py`) — executes layer math against physical KV pool.
+13. **`GrammarManager` + `Sampler.forward`** (`constrained/grammar_manager.py`, `layers/sampler.py`) — masks invalid logits (if structured output) and samples `next_token_ids`.
+14. **`Scheduler.process_batch_result` → `DetokenizerManager.event_loop` (`trim_matched_stop`) → `TokenizerManager.handle_loop`** — streams decoded text deltas back over ZMQ → HTTP SSE!
+
+---
+
+## 4. "Trace it yourself" practical exercises
+
+### Exercise A — Zero-code tracing with built-in schedule logs *(GPU or Xeon CPU server required; unverified locally)*
+Launch any SGLang server with these verified flags from `arg_groups/fields/observability.py`:
+```bash
+python3 -m sglang.launch_server \
+  --model-path <small-model> \
+  --log-requests --log-requests-level 2 \
+  --log-schedule-decisions
+```
+Send two identical system prompts back-to-back and watch the cached prefix hit and chunked prefill decision lines!
+
+### Exercise B — CPU-only unit-test trace (works on ANY laptop!)
+Run these real registered unit tests that stub GPU kernels via `maybe_stub_sgl_kernel()`:
+```bash
+python3 -m pdb test/registered/unit/managers/test_schedule_policy.py
+python3 test/registered/unit/managers/test_scheduler_schedule_decision_log.py
+python3 test/registered/unit/mem_cache/test_radix_cache_unit.py
+```
+Set a breakpoint inside `PrefillAdder.add_one_req` or `RadixCache.match_prefix` and inspect `req.prefix_indices`, `node.lock_ref`, and remaining token budget!
+
+### Exercise C — Print `ScheduleBatch` at every step *(do this in a scratch branch of your own fork, never on main!)*
+Drop this temporary 4-line print inside `Scheduler.run_batch` (`srt/managers/scheduler.py`) when testing a tiny model on a CPU/GPU box *(unverified live in this laptop session)*:
+```python
+print(
+    f"[STEP] mode={batch.forward_mode} bs={batch.batch_size()} "
+    f"extend_toks={batch.extend_num_tokens} "
+    f"reqs={[r.rid[:6] for r in batch.reqs]}"
+)
+```
+Watch `mode` flip between `ForwardMode.EXTEND` (prefill/chunks) and `ForwardMode.DECODE` — and watch finished request IDs vanish the instant they hit EOS!
+
+### Exercise D — Trace `sgl-router` policy selection on CPU
+Open `sgl-router/benches/policy_select.rs` and `sgl-router/src/policies_reorg/cache_aware.rs`. Trace how `load(A) > load_factor * load(B) && load(A) - load(B) > load_gap` decides whether to honor prefix owner **A** or overflow to fallback **B**. *(Requires Rust toolchain; `cargo test` not run locally here.)*

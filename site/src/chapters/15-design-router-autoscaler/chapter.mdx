@@ -1,0 +1,101 @@
+# Design: Fleet Router, GPU Autoscaler & Rapid-Fire Drill
+
+<Prereq>
+
+Interview prompt: *"Design the routing and autoscaling control plane for a 500-GPU multi-region LLM fleet serving mixed short chat, long-context RAG, and agentic tool workloads."*
+
+</Prereq>
+
+## 1. Why a normal L7 load balancer fails
+
+A classic L7 LB (Envoy / ALB / HAProxy) assumes requests are roughly equal cost and backends are stateless. Both assumptions collapse on LLMs:
+- **Cost variance is 100×–1,000×:** a 30-token greeting vs a 32,000-token RAG prompt.
+- **Backends are stateful:** each GPU replica holds gigabytes of warm **KV prefix caches** (Chapter 05) and dynamic paged KV pressure (Chapter 04).
+
+---
+
+## 2. Router architecture (stateless data plane + soft-state telemetry)
+
+```text
+                       ┌─────────────────────────────────────────────┐
+Incoming Req ─────────▶│ Router Pod Fleet (Go / Rust, stateless L7)  │
+                       │  1. Hash prompt prefix (first 256/512 tok)  │
+                       │  2. Look up warm replicas (soft-state map)  │
+                       │  3. Score by outstanding_tok + kv_pressure  │
+                       │  4. Bounded-load overflow (<= 1.5x minLoad) │
+                       │  5. P2C fallback for cold prefixes          │
+                       └───────┬──────────────────────────┬──────────┘
+                               │ response header load     │ async KV events
+                               │ (piggybacked telemetry!) │ (insert / evict)
+                               ▼                          ▼
+                       [Replica 0..N]            [Control Plane / Registry]
+```
+
+### The four routing signals
+1. **`waiting_tokens + active_prefill_tokens`** (leading queue delay predictor).
+2. **`kv_cache_util_pct`** (steer away from replicas above ~85% to prevent preemption storms!).
+3. **`prefix_match_len`** (estimated saved prefill tokens if routed here).
+4. **Live `step_ms` / `itl_p99` EWMA** (outlier ejection for sick/throttled GPUs).
+
+### Choosing the candidate (hybrid P2C + bounded-load prefix affinity)
+1. Compute `prefill_cost = (prompt_len - matched_prefix) * compute_weight`.
+2. Candidate set = top replica(s) holding the prefix **plus** 2 random healthy replicas (Power-of-Two-Choices).
+3. Reject any replica with `kv_util > 90%` or `draining == true`.
+4. Route to the warm replica iff `warm.outstanding_tokens <= 1.5 * min_candidate.outstanding_tokens`; otherwise route to the lightest healthy candidate!
+
+---
+
+## 3. Disaggregated P/D pool management
+
+- **Prefill pool** and **Decode pool** scale **independently**:
+  - Long-prompt RAG traffic burst? Scale **P pool** up!
+  - Long-output code-gen / reasoning burst? Scale **D pool** up!
+- **KV transfer transport:** Same-node NVLink first → cross-node RoCE/InfiniBand RDMA second (never slow TCP for 70B FP16!).
+- **Ratio sanity check:** Continuously track `P_queue_wait` vs `D_kv_util` and rebalance flexible nodes between pools when imbalance persists >10 min.
+
+---
+
+## 4. GPU autoscaler design (defeating 3–5 minute cold starts)
+
+1. **Primary scaling signals** (never CPU% or GPU SM%!):
+   - `avg_waiting_tokens_per_replica`
+   - `fleet_kv_util_p90`
+   - `ttft_p99 / ttft_slo` headroom ratio
+2. **Desired replicas formula (with headroom $h = 0.70$):**
+   $$N_{\text{desired}} = \left\lceil \frac{\text{Demand}}{\text{CapPerReplica} \times h} \right\rceil$$
+3. **Asymmetric stability policy:**
+   - **Scale UP fast** (1–2 consecutive breached 30s windows) + predictive schedule ramp before known business-hour peaks.
+   - **Scale DOWN slow** (cooldown **6–10 min** + consecutive low-load streak **3–5 min**) to prevent flapping and repeated 3-min cold starts!
+4. **Cold-start reduction stack:** Pre-baked container images on node NVMe → parallel weight streaming from regional cache/object store → cached CUDA Graph compilation artifacts (target &lt; 45–60 s ready time).
+5. **Graceful drain on scale-down:** Mark `draining=true` in router registry → let in-flight SSE streams finish → terminate pod only when `running == 0` (or grace timeout expires).
+
+---
+
+## 5. Multi-region failover & load shedding
+
+- **Active-active regional routing** with latency affinity + health checks.
+- On regional outage or capacity exhaustion: shed **batch / lowest priority** tier first (`429 + Retry-After`), shift **interactive enterprise** traffic to sibling region's 30% warm headroom, and trigger cross-region burst scale-up.
+
+---
+
+## 6. 15-Question Rapid-Fire Interview Cheat Sheet
+
+Print or recite these aloud before every inference systems loop:
+
+| # | Question | Two-sentence razor-sharp answer |
+|---:|---|---|
+| 1 | TTFT vs TPOT vs throughput? | TTFT is queue + prefill; TPOT/ITL is gap between tokens; throughput is total tok/s. Batching raises throughput and trades off TTFT/ITL. |
+| 2 | Why is decode memory-bound? | Each step emits 1 token/seq while streaming ALL weights + KV from HBM. Arithmetic intensity ≈ batch size, far below ridge point (~96 A100 / ~185 H100). |
+| 3 | KV cache formula? | `2 × layers × kv_heads × head_dim × bytes` per token. Llama-8B FP16 = 128 KiB/tok; 70B FP16 = 320 KiB/tok. |
+| 4 | Continuous batching? | Iteration-level scheduling (Orca): finished sequences exit immediately on EOS and waiting requests enter on the very next step. |
+| 5 | PagedAttention? | Fixed-size KV blocks + per-sequence block tables: ~2% internal waste, zero external fragmentation, ref-counted COW sharing, preemption on OOM. |
+| 6 | Prefix caching? | Cache immutable causal prefix KV (radix tree in SGLang, chained block hashes in vLLM); saves compute-bound prefill, requires pinning + `cache_salt`. |
+| 7 | Chunked prefill? | Per-step token budget (`max_num_batched_tokens`); decodes go first, prompt chunks piggyback on leftover budget so ITL never stalls. |
+| 8 | Speculative decoding? | Draft proposes `k` tokens, target verifies in 1 pass; rejection sampling `min(1, p/q)` + residual keeps output exact. Wins at low batch, loses past ridge! |
+| 9 | W4A16 vs FP8? | W4A16 slashes HBM reads 4× for memory-bound decode + huge KV gain, barely speeds prefill. FP8 accelerates both memory AND Hopper compute! |
+| 10 | TP vs PP vs EP? | TP splits every layer (2 all-reduces/layer, needs NVLink, lowers latency). PP splits layers (cheap links, adds bubbles). EP shards MoE experts via All-to-All. |
+| 11 | Why disaggregate P & D? | Prefill is compute-bound (TTFT) and decode is memory-bound (ITL); splitting eliminates interference at the cost of RDMA KV transfer + two pools to size. |
+| 12 | What to autoscale on? | Waiting tokens, KV utilization %, and SLO headroom — NEVER CPU% or GPU SM%. Combine warm headroom + hysteresis cooldowns for 3-min cold starts. |
+| 13 | Backpressure for LLMs? | Bounded queue, fast `429 + Retry-After`, deadline-aware admission, per-tenant token buckets, and immediate cancel propagation on client disconnect. |
+| 14 | What is goodput? | Requests per second that succeed AND satisfy both TTFT and ITL SLOs — optimize goodput/$, never raw tokens/s. |
+| 15 | Leases vs fencing tokens? | Leases expire on GC pauses/partitions causing split-brain zombies; monotonic fencing tokens enforced by storage reject stale writers deterministically. |
